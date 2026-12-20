@@ -311,7 +311,9 @@ class OverlayController(
     private val lifeMs: Long = 7000L
 
     /** Quita los mensajes viejos para que no tapen la película. */
-    private val prune: Runnable = Runnable {
+    private val prune: Runnable = Runnable { pruneTick() }
+
+    private fun pruneTick() {
         val now = System.currentTimeMillis()
         msgs.removeAll { now - it.at >= lifeMs }
         renderChat()
