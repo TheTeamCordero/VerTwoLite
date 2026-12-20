@@ -73,9 +73,18 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        buildUi()
-        peer.addStateListener(listener)
-        render(if (peer.connected) S.LIVE else S.HOME)
+        try {
+            buildUi()
+            peer.addStateListener(listener)
+            render(if (peer.connected) S.LIVE else S.HOME)
+        } catch (e: Throwable) {
+            // Si algo falla al dibujar, lo mostramos en pantalla en vez de cerrar la app.
+            val t = TextView(this).apply {
+                text = "Error al abrir:\n\n" + android.util.Log.getStackTraceString(e)
+                textSize = 12f; setPadding(32, 96, 32, 32); setTextIsSelectable(true)
+            }
+            setContentView(ScrollView(this).apply { addView(t) })
+        }
     }
 
     /** Se llama al crear y cada vez que cambia el tema (claro/oscuro), conservando el estado de la sesión. */
@@ -85,11 +94,6 @@ class MainActivity : Activity() {
         pulse?.cancel()
 
         window.setBackgroundDrawable(ColorDrawable(p.bgBottom))
-        window.insetsController?.setSystemBarsAppearance(
-            if (p.dark) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        )
-
         val root = FrameLayout(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(p.bgTop, p.bgBottom))
         }
@@ -158,6 +162,12 @@ class MainActivity : Activity() {
         content.addView(foot, LinearLayout.LayoutParams(MATCH, WRAP))
 
         setContentView(root)
+
+        // Debe ir DESPUÉS de setContentView: antes de eso el decor aún no existe y la app se cierra al abrir.
+        try {
+            val m = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (p.dark) 0 else m, m)
+        } catch (e: Exception) { }
     }
 
     private fun section() = LinearLayout(this).apply {
