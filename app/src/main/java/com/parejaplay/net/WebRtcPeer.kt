@@ -3,38 +3,36 @@ package com.parejaplay.net
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import com.parejaplay.domain.SyncChannel
+import com.parejaplay.domain.Handshake
+import com.parejaplay.domain.LinkState
+import com.parejaplay.domain.Protocol
 import org.webrtc.*
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 
-open class SdpAdapter : SdpObserver {
-    override fun onCreateSuccess(d: SessionDescription?) {}
-    override fun onSetSuccess() {}
-    override fun onCreateFailure(e: String?) {}
-    override fun onSetFailure(e: String?) {}
-}
-
 /** Conexión directa entre las dos parejas: audio, video ligero y canal de datos (chat/sync). */
-class WebRtcPeer(private val ctx: Context) : SyncChannel {
+class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
     private val main = Handler(Looper.getMainLooper())
     private val egl = EglBase.create()
-    val eglContext: EglBase.Context get() = egl.eglBaseContext
+    override val eglContext: EglBase.Context get() = egl.eglBaseContext
 
     private val factory: PeerConnectionFactory
     private val audioTrack: AudioTrack
     private val videoSource: VideoSource
     private val videoTrack: VideoTrack
-    private var capturer: CameraVideoCapturer? = null
-    private var helper: SurfaceTextureHelper? = null
+    private val camera: CameraSource
 
     private var pc: PeerConnection? = null
     private var dc: DataChannel? = null
     private var onMsg: ((String, String) -> Unit)? = null
-    private var gatherCb: (() -> Unit)? = null
-    private val stateListeners = CopyOnWriteArrayList<(String) -> Unit>()
-    var onRemoteVideo: ((VideoTrack) -> Unit)? = null
-    @Volatile var connected = false
+    @Volatile private var gatherCb: (() -> Unit)? = null
+    @Volatile private var gatherTimeout: Runnable? = null
+    @Volatile private var generation = 0
+    @Volatile private var up = false
+    private val stateListeners = CopyOnWriteArrayList<(LinkState) -> Unit>()
+
+    override var onRemoteVideo: ((VideoTrack) -> Unit)? = null
+    override val connected: Boolean get() = up
 
     init {
         PeerConnectionFactory.initialize(
@@ -48,115 +46,164 @@ class WebRtcPeer(private val ctx: Context) : SyncChannel {
         videoSource = factory.createVideoSource(false)
         videoTrack = factory.createVideoTrack("v0", videoSource)
         videoTrack.setEnabled(false) // cámara apagada por defecto = menos datos
+        camera = CameraSource(ctx.applicationContext, egl, videoSource.capturerObserver)
     }
 
-    fun addStateListener(l: (String) -> Unit) { stateListeners.add(l) }
-    fun removeStateListener(l: (String) -> Unit) { stateListeners.remove(l) }
-    private fun notifyState(s: String) = main.post { stateListeners.forEach { it(s) } }
+    // ---- Estado del enlace ----
+
+    override fun addStateListener(l: (LinkState) -> Unit) { stateListeners.addIfAbsent(l) }
+    override fun removeStateListener(l: (LinkState) -> Unit) { stateListeners.remove(l) }
+
+    private fun notifyState(s: LinkState) {
+        main.post { stateListeners.forEach { it(s) } }
+    }
+
+    // ---- Mensajes (chat, sincronía, cámara, corazón) ----
 
     override fun setOnMessage(l: (String, String) -> Unit) { onMsg = l }
 
     override fun send(type: String, payload: String) {
         val d = dc ?: return
         if (d.state() != DataChannel.State.OPEN) return
-        d.send(DataChannel.Buffer(ByteBuffer.wrap("$type|$payload".toByteArray()), false))
+        val bytes = Protocol.encode(type, payload.take(Protocol.MAX_PAYLOAD)).toByteArray()
+        d.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
     }
 
-    fun setMic(on: Boolean) { audioTrack.setEnabled(on) }
-
-    fun setCamera(on: Boolean) {
-        if (on) {
-            if (capturer == null) {
-                val en = Camera2Enumerator(ctx)
-                val name = en.deviceNames.firstOrNull { en.isFrontFacing(it) }
-                    ?: en.deviceNames.firstOrNull() ?: return
-                val c = en.createCapturer(name, null)
-                helper = SurfaceTextureHelper.create("cap", egl.eglBaseContext)
-                c.initialize(helper, ctx, videoSource.capturerObserver)
-                c.startCapture(320, 240, 15) // 240p, 15 fps: poco internet
-                capturer = c
+    private fun attach(ch: DataChannel) {
+        ch.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(p: Long) {}
+            override fun onStateChange() {}
+            override fun onMessage(b: DataChannel.Buffer?) {
+                b ?: return
+                val bytes = ByteArray(b.data.remaining())
+                b.data.get(bytes)
+                val msg = Protocol.decode(String(bytes)) ?: return
+                main.post { onMsg?.invoke(msg.first, msg.second) }
             }
-        } else {
-            try { capturer?.stopCapture() } catch (e: Exception) {}
-            capturer?.dispose(); helper?.dispose()
-            capturer = null; helper = null
-        }
-        videoTrack.setEnabled(on)
+        })
     }
 
-    // ---- Señalización manual (códigos por WhatsApp, sin servidor) ----
+    // ---- Medios locales ----
 
-    fun createOffer(cb: (String) -> Unit) {
+    override fun setMic(on: Boolean) { audioTrack.setEnabled(on) }
+
+    override fun setCamera(on: Boolean): Boolean {
+        val active = if (on) camera.start() else { camera.stop(); false }
+        videoTrack.setEnabled(active)
+        return active
+    }
+
+    // ---- Señalización (el intercambio de textos lo hace RoomCoordinator) ----
+
+    /** Observador de SDP que avisa del fallo en vez de ignorarlo. */
+    private open inner class FailAwareSdp : SdpObserver {
+        override fun onCreateSuccess(d: SessionDescription?) {}
+        override fun onSetSuccess() {}
+        override fun onCreateFailure(e: String?) { notifyState(LinkState.FAILED) }
+        override fun onSetFailure(e: String?) { notifyState(LinkState.FAILED) }
+    }
+
+    override fun createOffer(cb: (String) -> Unit) {
         close()
-        val p = newPc(); pc = p
-        dc = p.createDataChannel("sync", DataChannel.Init()).also { attach(it) }
-        p.createOffer(object : SdpAdapter() {
+        val p = newPc()
+        pc = p
+        dc = p.createDataChannel("sync", DataChannel.Init())?.also { attach(it) }
+        p.createOffer(object : FailAwareSdp() {
             override fun onCreateSuccess(d: SessionDescription?) {
-                gather(cb); p.setLocalDescription(SdpAdapter(), d)
+                gather(cb)
+                p.setLocalDescription(FailAwareSdp(), d)
             }
         }, MediaConstraints())
     }
 
-    fun acceptOffer(code: String, cb: (String) -> Unit) {
+    override fun acceptOffer(code: String, cb: (String) -> Unit) {
         val offer = SessionCode.decode(code)
         close()
-        val p = newPc(); pc = p
-        p.setRemoteDescription(object : SdpAdapter() {
+        val p = newPc()
+        pc = p
+        p.setRemoteDescription(object : FailAwareSdp() {
             override fun onSetSuccess() {
-                p.createAnswer(object : SdpAdapter() {
+                p.createAnswer(object : FailAwareSdp() {
                     override fun onCreateSuccess(d: SessionDescription?) {
-                        gather(cb); p.setLocalDescription(SdpAdapter(), d)
+                        gather(cb)
+                        p.setLocalDescription(FailAwareSdp(), d)
                     }
                 }, MediaConstraints())
             }
         }, offer)
     }
 
-    fun acceptAnswer(code: String) {
-        pc?.setRemoteDescription(SdpAdapter(), SessionCode.decode(code))
+    override fun acceptAnswer(code: String) {
+        pc?.setRemoteDescription(FailAwareSdp(), SessionCode.decode(code))
     }
 
+    /** Espera a que termine de reunir candidatos ICE (máx. 6 s) y entrega el código completo. */
     private fun gather(cb: (String) -> Unit) {
+        cancelGather()
         var done = false
-        val fire = {
-            if (!done) { done = true; pc?.localDescription?.let { cb(SessionCode.encode(it)) } }
+        val fire: () -> Unit = {
+            if (!done) {
+                done = true
+                cancelGather()
+                pc?.localDescription?.let { cb(SessionCode.encode(it)) }
+            }
         }
+        val timeout = Runnable { fire() }
         gatherCb = fire
-        main.postDelayed({ fire() }, 6000)
+        gatherTimeout = timeout
+        main.postDelayed(timeout, GATHER_TIMEOUT_MS)
+    }
+
+    private fun cancelGather() {
+        gatherTimeout?.let { main.removeCallbacks(it) }
+        gatherTimeout = null
+        gatherCb = null
     }
 
     private fun newPc(): PeerConnection {
+        val gen = ++generation
         val cfg = PeerConnection.RTCConfiguration(
             listOf(
                 PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
                 PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
             )
-        ).apply { sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN }
+        ).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+        }
 
         val p = factory.createPeerConnection(cfg, object : PeerConnection.Observer {
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
+                if (gen != generation) return // evento de una conexión anterior
                 when (s) {
                     PeerConnection.IceConnectionState.CONNECTED,
-                    PeerConnection.IceConnectionState.COMPLETED -> { connected = true; main.post { limitBitrate() }; notifyState("connected") }
-                    PeerConnection.IceConnectionState.DISCONNECTED -> notifyState("lost")
-                    PeerConnection.IceConnectionState.FAILED -> notifyState("failed")
+                    PeerConnection.IceConnectionState.COMPLETED -> {
+                        up = true
+                        main.post { limitBitrate() }
+                        notifyState(LinkState.CONNECTED)
+                    }
+                    PeerConnection.IceConnectionState.DISCONNECTED -> notifyState(LinkState.LOST)
+                    PeerConnection.IceConnectionState.FAILED -> { up = false; notifyState(LinkState.FAILED) }
                     else -> {}
                 }
             }
             override fun onIceConnectionReceivingChange(b: Boolean) {}
             override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {
-                if (s == PeerConnection.IceGatheringState.COMPLETE) main.post { gatherCb?.invoke() }
+                if (gen == generation && s == PeerConnection.IceGatheringState.COMPLETE) main.post { gatherCb?.invoke() }
             }
             override fun onIceCandidate(c: IceCandidate?) {}
             override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
             override fun onAddStream(s: MediaStream?) {}
             override fun onRemoveStream(s: MediaStream?) {}
-            override fun onDataChannel(ch: DataChannel?) { ch?.let { dc = it; attach(it) } }
+            override fun onDataChannel(ch: DataChannel?) {
+                if (gen != generation) return
+                ch?.let { dc = it; attach(it) }
+            }
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {
                 val t = r?.track()
-                if (t is VideoTrack) main.post { onRemoteVideo?.invoke(t) }
+                if (gen == generation && t is VideoTrack) main.post { onRemoteVideo?.invoke(t) }
             }
         })!!
         p.addTrack(audioTrack, listOf("s"))
@@ -164,6 +211,7 @@ class WebRtcPeer(private val ctx: Context) : SyncChannel {
         return p
     }
 
+    /** Tope de datos: video 150 kbps, audio 32 kbps. */
     private fun limitBitrate() {
         try {
             pc?.senders?.forEach { s ->
@@ -173,27 +221,23 @@ class WebRtcPeer(private val ctx: Context) : SyncChannel {
                 params.encodings.forEach { it.maxBitrateBps = max }
                 s.setParameters(params)
             }
-        } catch (e: Exception) {}
+        } catch (e: Exception) { }
     }
 
-    private fun attach(ch: DataChannel) {
-        ch.registerObserver(object : DataChannel.Observer {
-            override fun onBufferedAmountChange(p: Long) {}
-            override fun onStateChange() {}
-            override fun onMessage(b: DataChannel.Buffer?) {
-                b ?: return
-                val bytes = ByteArray(b.data.remaining()); b.data.get(bytes)
-                val s = String(bytes); val i = s.indexOf('|')
-                if (i < 0) return
-                main.post { onMsg?.invoke(s.substring(0, i), s.substring(i + 1)) }
-            }
-        })
+    override fun close() {
+        cancelGather()
+        generation++
+        camera.stop()
+        videoTrack.setEnabled(false)
+        audioTrack.setEnabled(true)
+        try { dc?.close(); dc?.dispose() } catch (e: Exception) { }
+        dc = null
+        try { pc?.close(); pc?.dispose() } catch (e: Exception) { }
+        pc = null
+        up = false
     }
 
-    fun close() {
-        setCamera(false); setMic(true)
-        dc?.close(); dc = null
-        pc?.close(); pc?.dispose(); pc = null
-        gatherCb = null; connected = false
+    private companion object {
+        const val GATHER_TIMEOUT_MS = 6000L
     }
 }

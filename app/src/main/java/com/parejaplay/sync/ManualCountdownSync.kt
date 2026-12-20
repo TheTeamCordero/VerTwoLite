@@ -3,6 +3,7 @@ package com.parejaplay.sync
 import android.os.Handler
 import android.os.Looper
 import com.parejaplay.domain.PlaybackSync
+import com.parejaplay.domain.Protocol
 import com.parejaplay.domain.SyncChannel
 import com.parejaplay.domain.SyncUi
 
@@ -10,10 +11,16 @@ import com.parejaplay.domain.SyncUi
 class ManualCountdownSync(private val channel: SyncChannel, private val ui: SyncUi) : PlaybackSync {
     private val h = Handler(Looper.getMainLooper())
 
-    override fun request(action: String) { channel.send("SYNC", action); run(action) }
-    override fun onRemote(action: String) = run(action)
+    override fun request(action: String) {
+        channel.send(Protocol.SYNC, action)
+        start(action)
+    }
 
-    private fun run(action: String) {
+    override fun onRemote(action: String) = start(action)
+
+    override fun cancel() = h.removeCallbacksAndMessages(null)
+
+    private fun start(action: String) {
         h.removeCallbacksAndMessages(null)
         for (i in 3 downTo 1) h.postDelayed({ ui.showCountdown(action, i) }, (3 - i) * 1000L)
         h.postDelayed({ ui.showGo(action) }, 3000L)

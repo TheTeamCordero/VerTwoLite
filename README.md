@@ -20,3 +20,12 @@ Usen audífonos para evitar eco.
 - Fuente opcional: copia `fredoka.ttf` a `app/src/main/res/font/` y se usa automáticamente.
 - **Ventana redimensionable**: arrastra el tirador ⌟ de la esquina inferior izquierda del panel para hacerlo más pequeño o grande (se recuerda el tamaño).
 - **Chat limpio**: los mensajes desaparecen solos a los 7 segundos y al cerrar el chat o el panel.
+
+## v4.0 — estabilidad, ligereza y arquitectura
+- **Arranque ligero**: el motor de WebRTC ya no se crea al abrir la app, solo al crear/unirse a una sala. La cámara de la pareja solo se decodifica mientras está encendida.
+- **Burbuja**: nunca se sale de la pantalla (se limita al arrastrar, redimensionar y rotar); los toques fuera del panel siguen llegando a la película aunque el chat tenga el teclado abierto; los mensajes nuevos se ven junto a la burbuja cuando el panel está oculto; botones de 48 dp.
+- **Cámara redondeada** con `RoundedMask` (no depende de `clipToOutline`, que falla con `SurfaceView`).
+- **Conexión**: si no conecta en 45 s avisa; si se pierde la conexión el servicio se cierra solo; el estado "Reconectando…" se ve en la burbuja.
+- **Permisos**: solo el micrófono y "mostrar sobre otras apps" son obligatorios; cámara y notificaciones son opcionales.
+- **Arquitectura (SOLID)**: contratos en `domain/` (`CallControls`, `LinkStateSource`, `Handshake`, `SyncChannel`, `PlaybackSync`…), `WebRtcPeer` separado de `CameraSource`, chat en `ChatBuffer` (lógica pura), `OverlayController` solo gestiona la ventana.
+- **APK liviano**: el workflow también genera `ParejaPlay-APK-liviano` (release con R8, firmado con llave de debug).

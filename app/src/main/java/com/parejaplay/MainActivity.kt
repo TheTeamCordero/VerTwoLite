@@ -27,8 +27,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import com.parejaplay.net.NtfySignaling
-import com.parejaplay.net.RoomCoordinator
+import com.parejaplay.domain.LinkState
 import com.parejaplay.ui.DoodleView
 import com.parejaplay.ui.Ic
 import com.parejaplay.ui.Theme
@@ -38,12 +37,14 @@ class MainActivity : Activity() {
     private companion object {
         const val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
         const val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
+        const val REQ_PERMS = 1
     }
 
     private enum class S { HOME, HOST, GUEST, LIVE }
 
-    private val peer get() = (application as App).peer
-    private val coord by lazy { RoomCoordinator(peer, NtfySignaling()) }
+    private val app get() = application as App
+    private val coord get() = app.coordinator
+    private var askedOptional = false
     private var state = S.HOME
     private var currentCode = ""
     private var statusText = ""
@@ -61,12 +62,12 @@ class MainActivity : Activity() {
     private lateinit var btnShare: View
     private var pulse: ObjectAnimator? = null
 
-    private val listener: (String) -> Unit = { s ->
+    private val listener: (LinkState) -> Unit = { s ->
         runOnUiThread {
             when (s) {
-                "connected" -> { render(S.LIVE); setStatus("") }
-                "lost" -> setStatus("Conexión inestable, reintentando…")
-                "failed" -> { reset(); setStatus("No se pudo conectar. Prueben con la misma red Wi‑Fi.", true) }
+                LinkState.CONNECTED -> { render(S.LIVE); setStatus("") }
+                LinkState.LOST -> setStatus("Conexión inestable, reintentando…")
+                LinkState.FAILED -> { reset(); setStatus("No se pudo conectar. Prueben con la misma red Wi-Fi.", true) }
             }
         }
     }
@@ -75,8 +76,8 @@ class MainActivity : Activity() {
         super.onCreate(b)
         try {
             buildUi()
-            peer.addStateListener(listener)
-            render(if (peer.connected) S.LIVE else S.HOME)
+            app.peerIfCreated?.addStateListener(listener)
+            render(if (app.peerIfCreated?.connected == true) S.LIVE else S.HOME)
         } catch (e: Throwable) {
             // Si algo falla al dibujar, lo mostramos en pantalla en vez de cerrar la app.
             val t = TextView(this).apply {
@@ -275,8 +276,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (state == S.LIVE && !peer.connected) { render(S.HOME); setStatus("") }
-        else if (state != S.LIVE && peer.connected) render(S.LIVE)
+        val live = app.peerIfCreated?.connected == true
+        if (state == S.LIVE && !live) { render(S.HOME); setStatus("") }
+        else if (state != S.LIVE && live) render(S.LIVE)
     }
 
     private fun fmt(code: String) = if (code.length == 6) code.substring(0, 3) + "-" + code.substring(3) else code
@@ -314,18 +316,23 @@ class MainActivity : Activity() {
     }
 
     private fun reset() {
-        coord.cancel()
+        app.coordinatorIfCreated?.cancel()
         stopService(Intent(this, CallService::class.java))
         render(S.HOME); setStatus("")
     }
 
-    private fun startSession() { startForegroundService(Intent(this, CallService::class.java)) }
+    private fun startSession() {
+        app.peer.addStateListener(listener)   // crea el motor de WebRTC solo ahora
+        startForegroundService(Intent(this, CallService::class.java))
+    }
 
+    /** El micrófono y "mostrar sobre otras apps" son obligatorios; la cámara y las notificaciones son opcionales. */
     private fun ready(): Boolean {
-        val need = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS)
+        val optional = listOf(Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (need.isNotEmpty()) {
-            requestPermissions(need.toTypedArray(), 1)
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions((listOf(Manifest.permission.RECORD_AUDIO) + optional).toTypedArray(), REQ_PERMS)
+            askedOptional = true
             Toast.makeText(this, "Acepta los permisos y toca de nuevo", Toast.LENGTH_LONG).show()
             return false
         }
@@ -334,8 +341,31 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Activa \"Mostrar sobre otras apps\" y vuelve", Toast.LENGTH_LONG).show()
             return false
         }
+        if (optional.isNotEmpty() && !askedOptional) {
+            askedOptional = true
+            requestPermissions(optional.toTypedArray(), REQ_PERMS)
+        }
         return true
     }
 
-    override fun onDestroy() { pulse?.cancel(); peer.removeStateListener(listener); super.onDestroy() }
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (code != REQ_PERMS) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            setStatus("Permisos listos. Toca de nuevo.")
+        } else {
+            setStatus("Sin micrófono no podemos hablar. Actívalo en Ajustes > Apps > Cine en Pareja > Permisos.", true)
+        }
+    }
+
+    override fun onDestroy() {
+        pulse?.cancel()
+        app.peerIfCreated?.removeStateListener(listener)
+        // Si se cierra la app mientras se espera a la pareja, se cancela la sala (no queda nada colgado).
+        if (!isChangingConfigurations && (state == S.HOST || state == S.GUEST)) {
+            app.coordinatorIfCreated?.cancel()
+            stopService(Intent(this, CallService::class.java))
+        }
+        super.onDestroy()
+    }
 }
