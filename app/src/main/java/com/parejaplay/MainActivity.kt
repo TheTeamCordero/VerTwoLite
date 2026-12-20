@@ -2,7 +2,6 @@ package com.parejaplay
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -26,10 +25,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.parejaplay.net.NtfySignaling
-import com.parejaplay.net.PrivateSignaling
 import com.parejaplay.net.RoomCoordinator
-import com.parejaplay.net.SignalingChannel
-import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private companion object {
@@ -44,54 +40,7 @@ class MainActivity : Activity() {
     private enum class S { HOME, HOST, GUEST, LIVE }
 
     private val peer get() = (application as App).peer
-    private val prefs by lazy { getSharedPreferences("cfg", Context.MODE_PRIVATE) }
-    private lateinit var coord: RoomCoordinator
-    private lateinit var tvMode: TextView
-
-    private fun serverUrl() = prefs.getString("server", "") ?: ""
-
-    private fun newCoord(): RoomCoordinator {
-        val u = serverUrl()
-        val sig: SignalingChannel = if (u.isEmpty()) NtfySignaling() else PrivateSignaling(u)
-        return RoomCoordinator(peer, sig)
-    }
-
-    private fun refreshMode() {
-        tvMode.text = if (serverUrl().isEmpty()) "Conexión: servicio público" else "Conexión: servidor privado 🔒"
-    }
-
-    private fun showServerDialog() {
-        val et = EditText(this).apply {
-            hint = "https://tu-dominio.ngrok-free.app"; setText(serverUrl())
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            isSingleLine = true; setPadding(dp(20), dp(16), dp(20), dp(16))
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Servidor privado")
-            .setMessage("Escribe la dirección que muestra el programa Servidor Cordero en tu PC. Los dos celulares deben usar la misma.")
-            .setView(et)
-            .setPositiveButton("Guardar") { _, _ ->
-                var u = et.text.toString().trim().trimEnd('/')
-                if (u.isNotEmpty() && !u.startsWith("http")) u = "https://$u"
-                prefs.edit().putString("server", u).apply()
-                coord = newCoord(); refreshMode()
-                if (u.isNotEmpty()) thread {
-                    val ok = PrivateSignaling(u).health()
-                    runOnUiThread {
-                        Toast.makeText(
-                            this,
-                            if (ok) "✅ Servidor privado conectado" else "⚠️ Guardado, pero no responde. ¿Está abierto en tu PC?",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            }
-            .setNeutralButton("Usar público") { _, _ ->
-                prefs.edit().remove("server").apply(); coord = newCoord(); refreshMode()
-            }
-            .setNegativeButton("Cancelar", null)
-            .show()
-    }
+    private val coord by lazy { RoomCoordinator(peer, NtfySignaling()) }
     private var state = S.HOME
 
     private lateinit var tvStatus: TextView
@@ -147,7 +96,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        coord = newCoord()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -202,11 +150,6 @@ class MainActivity : Activity() {
         secHome.addView(btnHost); secHome.addView(btnGuest)
         secHome.addView(text("Uno crea la sala y el otro se une con el código de 6 letras.", 13f, GRAY)
             .apply { setPadding(0, dp(16), 0, 0) })
-        tvMode = text("", 12f, GRAY).apply { setPadding(0, dp(18), 0, 0) }
-        secHome.addView(tvMode)
-        secHome.addView(text("⚙️ Configurar servidor privado", 13f, PURPLE, true).apply {
-            setPadding(dp(8), dp(8), dp(8), dp(4)); setOnClickListener { showServerDialog() }
-        })
 
         // --- Anfitrión ---
         secHost = section()
@@ -284,7 +227,6 @@ class MainActivity : Activity() {
 
         peer.addStateListener(listener)
         render(if (peer.connected) S.LIVE else S.HOME)
-        refreshMode()
     }
 
     override fun onResume() {

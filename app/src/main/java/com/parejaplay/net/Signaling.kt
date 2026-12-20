@@ -5,6 +5,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.security.MessageDigest
 
 /** Buzón temporal para que los dos celulares se encuentren con un código corto. */
 interface SignalingChannel {
@@ -18,7 +19,10 @@ class NtfySignaling : SignalingChannel {
     private val base = "https://ntfy.sh/"
     @Volatile private var conn: HttpURLConnection? = null
 
-    private fun topic(room: String, kind: String) = Topic.of(room, kind)
+    private fun topic(room: String, kind: String): String {
+        val h = MessageDigest.getInstance("SHA-256").digest("parejaplay:$room".toByteArray())
+        return "pp" + h.take(10).joinToString("") { "%02x".format(it) } + kind
+    }
 
     override fun publish(room: String, kind: String, data: String) {
         val c = URL(base + topic(room, kind)).openConnection() as HttpURLConnection
