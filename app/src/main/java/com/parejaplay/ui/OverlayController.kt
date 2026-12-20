@@ -32,16 +32,16 @@ class OverlayController(
     var sync: PlaybackSync? = null
 
     private companion object {
-        val IDLE = 0xCC222222.toInt()
-        val RED = 0xDDD32F2F.toInt()
-        val GREEN = 0xDD2E7D32.toInt()
+        val IDLE = intArrayOf(0xFF3A5BD9.toInt(), 0xFF8E3FD1.toInt())
+        val RED = intArrayOf(0xFFE53935.toInt(), 0xFFB71C1C.toInt())
+        val GREEN = intArrayOf(0xFF43A047.toInt(), 0xFF1B5E20.toInt())
     }
 
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val h = Handler(Looper.getMainLooper())
     private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
 
-    private val bubbleBg = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(IDLE) }
+    private val bubbleBg = GradientDrawable(GradientDrawable.Orientation.TL_BR, IDLE).apply { shape = GradientDrawable.OVAL }
     private val bubble = TextView(ctx).apply {
         text = "🎬"; textSize = 20f; gravity = Gravity.CENTER
         setTextColor(Color.WHITE); background = bubbleBg
@@ -98,6 +98,8 @@ class OverlayController(
         input.apply {
             hint = "Mensaje"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
             inputType = InputType.TYPE_CLASS_TEXT; maxLines = 1
+            background = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setColor(0x33FFFFFF) }
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         chatBox.apply {
@@ -109,7 +111,7 @@ class OverlayController(
         panel.apply {
             orientation = LinearLayout.VERTICAL; visibility = View.GONE
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(0xEE1E1E1E.toInt()) }
+            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(0xF01B1A4B.toInt()) }
             layoutParams = LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT)
             addView(status); addView(video); addView(row); addView(chatBox); addView(log)
         }
@@ -188,7 +190,7 @@ class OverlayController(
         val pause = action == "PAUSE"
         status.text = (if (pause) "⏸ PAUSA en " else "▶ PLAY en ") + n
         status.visibility = View.VISIBLE
-        bubble.text = n.toString(); bubbleBg.setColor(if (pause) RED else GREEN)
+        bubble.text = n.toString(); bubbleBg.colors = if (pause) RED else GREEN
         vibrate(40)
     }
 
@@ -196,7 +198,7 @@ class OverlayController(
         status.text = if (action == "PAUSE") "⏸ ¡PAUSA YA!" else "▶ ¡PLAY YA!"
         bubble.text = "¡YA!"; vibrate(300)
         h.postDelayed({
-            status.visibility = View.GONE; bubble.text = "🎬"; bubbleBg.setColor(IDLE)
+            status.visibility = View.GONE; bubble.text = "🎬"; bubbleBg.colors = IDLE
         }, 2500)
     }
 
