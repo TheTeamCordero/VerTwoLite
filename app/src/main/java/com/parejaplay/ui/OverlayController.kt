@@ -41,7 +41,7 @@ class OverlayController(
     private val h = Handler(Looper.getMainLooper())
     private fun dp(v: Int) = ui.dp(v)
 
-    private data class Msg(val mine: Boolean, val text: String)
+    private data class Msg(val mine: Boolean, val text: String, val at: Long = System.currentTimeMillis())
 
     // --- Burbuja ---
     private val bubbleBg = ui.raised(p.card, p.line, 0f, p.accentShadow, 2.5f, 4, oval = true)
@@ -63,6 +63,10 @@ class OverlayController(
 
     // --- Panel ---
     private val panel = LinearLayout(ctx)
+    private val scaleBox = ScaleBox(ctx)
+    private val host = FrameLayout(ctx)
+    private val prefs = ctx.getSharedPreferences("pp_overlay", Context.MODE_PRIVATE)
+    private var winScale = prefs.getFloat("scale", 1f).coerceIn(0.55f, 1.5f)
     private val banner = ui.tv("", 14f, p.text, 800)
     private val statusDot = View(ctx)
     private val statusText = ui.tv("Conectados", 11f, p.textSoft, 600, center = false)
@@ -201,10 +205,10 @@ class OverlayController(
 
         val off = 5
         panel.apply {
-            orientation = LinearLayout.VERTICAL; visibility = View.GONE
+            orientation = LinearLayout.VERTICAL
             background = ui.raised(p.card, p.line, 28f, p.shadow, 2.5f, off)
             setPadding(dp(14), dp(14), dp(14 + off), dp(14 + off))
-            layoutParams = LinearLayout.LayoutParams(dp(322), LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+            layoutParams = FrameLayout.LayoutParams(dp(322), FrameLayout.LayoutParams.WRAP_CONTENT)
             addView(header)
             addView(banner, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
             addView(videoTile, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(176)).apply { topMargin = dp(12) })
@@ -215,8 +219,35 @@ class OverlayController(
 
         root.apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.END
-            addView(bubble); addView(panel)
+            addView(bubble); addView(scaleBox)
         }
+
+        // Ventana redimensionable: arrastra el tirador de la esquina inferior izquierda
+        val grip = ui.iconView(Ic.GRIP, 18, p.textSoft).apply {
+            contentDescription = "Cambiar tamaño"
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        host.addView(panel)
+        host.addView(grip, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.BOTTOM or Gravity.START).apply { leftMargin = dp(2); bottomMargin = dp(1) })
+        scaleBox.addView(host)
+        scaleBox.scale = winScale
+        scaleBox.visibility = View.GONE
+        grip.setOnTouchListener(object : View.OnTouchListener {
+            var sx = 0f; var sy = 0f; var s0 = 1f
+            override fun onTouch(v: View, e: MotionEvent): Boolean {
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; s0 = winScale }
+                    MotionEvent.ACTION_MOVE -> {
+                        val d = ((sx - e.rawX) + (e.rawY - sy)) / 2f
+                        winScale = (s0 + d / dp(322)).coerceIn(0.55f, 1.5f)
+                        scaleBox.scale = winScale
+                        if (shown) wm.updateViewLayout(root, lp)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> prefs.edit().putFloat("scale", winScale).apply()
+                }
+                return true
+            }
+        })
 
         bubble.setOnTouchListener(object : View.OnTouchListener {
             var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
@@ -245,17 +276,18 @@ class OverlayController(
     }
 
     private fun togglePanel() {
-        val open = panel.visibility != View.VISIBLE
-        panel.visibility = if (open) View.VISIBLE else View.GONE
+        val open = scaleBox.visibility != View.VISIBLE
+        scaleBox.visibility = if (open) View.VISIBLE else View.GONE
+        panel.visibility = View.VISIBLE
         if (open) badge.visibility = View.GONE
-        else { chatRow.visibility = View.GONE; setFocusable(false) }
+        else { chatRow.visibility = View.GONE; clearChat(); setFocusable(false) }
     }
 
     private fun toggleChat() {
         val open = chatRow.visibility != View.VISIBLE
         chatRow.visibility = if (open) View.VISIBLE else View.GONE
         setFocusable(open)
-        if (open) input.requestFocus()
+        if (open) input.requestFocus() else clearChat()
     }
 
     private fun setFocusable(f: Boolean) {
@@ -271,8 +303,26 @@ class OverlayController(
     }
 
     private fun addMsg(mine: Boolean, t: String) {
-        msgs.addLast(Msg(mine, t)); while (msgs.size > 4) msgs.removeFirst()
+        msgs.addLast(Msg(mine, t)); while (msgs.size > 3) msgs.removeFirst()
+        h.removeCallbacks(prune); h.postDelayed(prune, 1000)
+        renderChat()
+    }
+
+    private val lifeMs = 7000L
+
+    /** Quita los mensajes viejos para que no tapen la película. */
+    private val prune = Runnable {
+        val now = System.currentTimeMillis()
+        msgs.removeAll { now - it.at >= lifeMs }
+        renderChat()
+        if (msgs.isNotEmpty()) h.postDelayed(prune, 1000)
+    }
+
+    private fun clearChat() { h.removeCallbacks(prune); msgs.clear(); renderChat() }
+
+    private fun renderChat() {
         chatLog.removeAllViews()
+        if (msgs.isEmpty()) { chatLog.visibility = View.GONE; return }
         msgs.forEach { m ->
             val b = ui.tv(m.text, 13f, if (m.mine) p.onAccent else p.text, 500, center = false).apply {
                 background = GradientDrawable().apply {
@@ -304,11 +354,11 @@ class OverlayController(
 
     fun onChat(text: String) {
         addMsg(false, text)
-        if (panel.visibility != View.VISIBLE) { badge.visibility = View.VISIBLE; vibrate(60) }
+        if (scaleBox.visibility != View.VISIBLE) { badge.visibility = View.VISIBLE; vibrate(60) }
     }
 
     fun onHeart() {
-        if (panel.visibility != View.VISIBLE) badge.visibility = View.VISIBLE
+        if (scaleBox.visibility != View.VISIBLE) badge.visibility = View.VISIBLE
         flash("Tu pareja te envió un corazón", p.softBg, p.text, 2500); vibrate(120)
     }
 

@@ -18,3 +18,5 @@ Usen audífonos para evitar eco.
 - Panel de la burbuja nuevo: cabecera, aviso de cuenta regresiva, cámara, chat en globos y barra de controles.
 - Corazón 💜: envía un corazón a tu pareja (mensaje `HEART` por el canal de datos).
 - Fuente opcional: copia `fredoka.ttf` a `app/src/main/res/font/` y se usa automáticamente.
+- **Ventana redimensionable**: arrastra el tirador ⌟ de la esquina inferior izquierda del panel para hacerlo más pequeño o grande (se recuerda el tamaño).
+- **Chat limpio**: los mensajes desaparecen solos a los 7 segundos y al cerrar el chat o el panel.
