@@ -1,7 +1,7 @@
 package com.parejaplay.ui
 
 import android.content.Context
-import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -12,18 +12,22 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.parejaplay.domain.PlaybackSync
 import com.parejaplay.domain.SyncUi
 import com.parejaplay.net.WebRtcPeer
+import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 import kotlin.math.abs
 
-/** Burbuja flotante + panel (micrófono, cámara, chat, pausa/play, ocultar). */
+/** Burbuja flotante + panel de videollamada (cámara con esquinas redondeadas, controles, chat, pausa/play sincronizado). */
 class OverlayController(
     private val ctx: Context,
     private val peer: WebRtcPeer,
@@ -31,34 +35,53 @@ class OverlayController(
 ) : SyncUi {
     var sync: PlaybackSync? = null
 
-    private companion object {
-        val IDLE = intArrayOf(0xFF3A5BD9.toInt(), 0xFF8E3FD1.toInt())
-        val RED = intArrayOf(0xFFE53935.toInt(), 0xFFB71C1C.toInt())
-        val GREEN = intArrayOf(0xFF43A047.toInt(), 0xFF1B5E20.toInt())
-    }
-
+    private val p = Theme.palette(ctx)
+    private val ui = Ui(ctx, p)
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val h = Handler(Looper.getMainLooper())
-    private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
+    private fun dp(v: Int) = ui.dp(v)
 
-    private val bubbleBg = GradientDrawable(GradientDrawable.Orientation.TL_BR, IDLE).apply { shape = GradientDrawable.OVAL }
-    private val bubble = TextView(ctx).apply {
-        text = "🎬"; textSize = 20f; gravity = Gravity.CENTER
-        setTextColor(Color.WHITE); background = bubbleBg
-        layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+    private data class Msg(val mine: Boolean, val text: String)
+
+    // --- Burbuja ---
+    private val bubbleBg = ui.raised(p.card, p.line, 0f, p.accentShadow, 2.5f, 4, oval = true)
+    private val bubbleFace = bubbleBg.getDrawable(1) as GradientDrawable
+    private val bubbleLogo = ui.iconView(Ic.CAT, 38)
+    private val bubbleNum = ui.tv("", 22f, 0xFFFFFFFF.toInt(), 800).apply { visibility = View.GONE }
+    private val badge = View(ctx).apply {
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(p.accent); setStroke(dp(2), p.card) }
+        visibility = View.GONE
     }
+    private val bubble = FrameLayout(ctx).apply {
+        background = bubbleBg
+        setPadding(0, 0, dp(4), dp(4))
+        addView(bubbleLogo, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
+        addView(bubbleNum, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        addView(badge, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.TOP or Gravity.END).apply { topMargin = dp(2); rightMargin = dp(6) })
+        layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { gravity = Gravity.END }
+    }
+
+    // --- Panel ---
     private val panel = LinearLayout(ctx)
-    private val status = TextView(ctx)
+    private val banner = ui.tv("", 14f, p.text, 800)
+    private val statusDot = View(ctx)
+    private val statusText = ui.tv("Conectados", 11f, p.textSoft, 600, center = false)
+    private val videoTile = FrameLayout(ctx)
     private val video = SurfaceViewRenderer(ctx)
-    private val log = TextView(ctx)
-    private val chatBox = LinearLayout(ctx)
+    private val placeholder = LinearLayout(ctx)
+    private val chatLog = LinearLayout(ctx)
+    private val chatRow = LinearLayout(ctx)
     private val input = EditText(ctx)
     private val root = LinearLayout(ctx)
-    private val lines = ArrayDeque<String>()
+    private val msgs = ArrayDeque<Msg>()
     private var track: VideoTrack? = null
     private var shown = false
     private var micOn = true
     private var camOn = false
+
+    private lateinit var btnMic: Ui.IconBtn
+    private lateinit var btnCam: Ui.IconBtn
+    private lateinit var btnChat: Ui.IconBtn
 
     private val lp = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -66,54 +89,128 @@ class OverlayController(
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
     ).apply { gravity = Gravity.TOP or Gravity.END; x = dp(8); y = dp(120) }
 
-    private fun btn(t: String, f: (TextView) -> Unit) = TextView(ctx).apply {
-        text = t; textSize = 20f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
-        layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
-        setOnClickListener { f(this) }
+    private fun roundOutline(radiusDp: Int) = object : ViewOutlineProvider() {
+        override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(radiusDp).toFloat()) }
+    }
+
+    private fun setOff(b: Ui.IconBtn, off: Boolean) {
+        b.face.setColor(if (off) p.dangerSoft else p.softBg)
     }
 
     init {
+        val tileRadius = 22
+
+        // Cámara de la pareja: esquinas redondeadas + borde
         video.init(peer.eglContext, null)
         video.setMirror(false)
+        video.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+        video.setZOrderMediaOverlay(true)
+        video.clipToOutline = true
+        video.outlineProvider = roundOutline(tileRadius)
         video.visibility = View.GONE
-        video.layoutParams = LinearLayout.LayoutParams(dp(160), dp(120)).apply { gravity = Gravity.CENTER_HORIZONTAL }
 
-        status.apply { setTextColor(Color.YELLOW); textSize = 14f; gravity = Gravity.CENTER; visibility = View.GONE }
-        log.apply { setTextColor(Color.WHITE); textSize = 12f }
-
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(btn("🎤") { micOn = !micOn; peer.setMic(micOn); it.text = if (micOn) "🎤" else "🔇" })
-            addView(btn("🚫") {
-                camOn = !camOn; peer.setCamera(camOn); peer.send("CAM", if (camOn) "1" else "0")
-                it.text = if (camOn) "📷" else "🚫"
-            })
-            addView(btn("💬") { toggleChat() })
-            addView(btn("⏸") { sync?.request("PAUSE") })
-            addView(btn("▶") { sync?.request("PLAY") })
-            addView(btn("➖") { togglePanel() })
-            addView(btn("✕") { onStop() })
+        placeholder.apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            background = GradientDrawable().apply { cornerRadius = dp(tileRadius).toFloat(); setColor(p.softBg) }
+            addView(ui.iconView(Ic.CAT, 64))
+            addView(ui.tv("Cámara apagada", 12f, p.textSoft, 600).apply { setPadding(0, dp(8), 0, 0) })
         }
 
+        val nameChip = ui.tv("Tu pareja", 11f, 0xFFFFFFFF.toInt(), 700).apply {
+            background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0x99000000.toInt()) }
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        }
+
+        videoTile.apply {
+            clipToOutline = true
+            outlineProvider = roundOutline(tileRadius)
+            addView(placeholder, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(video, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(nameChip, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.BOTTOM).apply { setMargins(dp(10), 0, 0, dp(10)) })
+            foreground = GradientDrawable().apply { cornerRadius = dp(tileRadius).toFloat(); setStroke(dp(2), p.line); setColor(0) }
+        }
+
+        // Cabecera
+        statusDot.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(p.ok) }
+        val titleCol = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(ui.tv("Cine en Pareja", 14f, p.text, 800, center = false))
+            val st = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(3), 0, 0) }
+            st.addView(statusDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
+            st.addView(statusText)
+            addView(st)
+        }
+        val btnHeart = ui.iconButton(Ic.HEART, 36, "Enviar un corazón") { sendHeart() }
+        val btnHide = ui.iconButton(Ic.WINDOW, 36, "Ocultar panel") { togglePanel() }
+        val btnClose = ui.iconButton(Ic.CLOSE, 36, "Terminar sesión") { onStop() }
+        btnClose.face.setColor(p.dangerSoft)
+        val header = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(ui.logoView(32), LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(8) })
+            addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(btnHeart.root); addView(btnHide.root, LinearLayout.LayoutParams(dp(39), dp(39)).apply { leftMargin = dp(4) })
+            addView(btnClose.root, LinearLayout.LayoutParams(dp(39), dp(39)).apply { leftMargin = dp(4) })
+        }
+
+        // Aviso de cuenta regresiva
+        banner.apply {
+            visibility = View.GONE; setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+
+        // Chat
+        chatLog.apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         input.apply {
-            hint = "Mensaje"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-            inputType = InputType.TYPE_CLASS_TEXT; maxLines = 1
-            background = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setColor(0x33FFFFFF) }
+            hint = "Escribe un mensaje"; textSize = 14f; setTextColor(p.text); setHintTextColor(p.textSoft)
+            typeface = ui.font(500)
+            inputType = InputType.TYPE_CLASS_TEXT; maxLines = 1; isSingleLine = true
+            background = GradientDrawable().apply { cornerRadius = dp(22).toFloat(); setColor(p.inputBg); setStroke(dp(2), p.line) }
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        chatBox.apply {
-            orientation = LinearLayout.HORIZONTAL; visibility = View.GONE
-            addView(input)
-            addView(btn("➤") { sendChat() }.apply { layoutParams = LinearLayout.LayoutParams(dp(44), dp(40)) })
+        val btnSend = ui.iconButton(Ic.SEND, 40, "Enviar") { sendChat() }
+        chatRow.apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
+            addView(input, LinearLayout.LayoutParams(0, dp(42), 1f))
+            addView(btnSend.root, LinearLayout.LayoutParams(dp(43), dp(43)).apply { leftMargin = dp(8) })
         }
 
+        // Barra de controles
+        btnMic = ui.iconButton(Ic.MIC, 46, "Micrófono") {
+            micOn = !micOn; peer.setMic(micOn)
+            btnMic.slash.visibility = if (micOn) View.GONE else View.VISIBLE; setOff(btnMic, !micOn)
+        }
+        btnCam = ui.iconButton(Ic.BLOCK, 46, "Cámara") {
+            camOn = !camOn; peer.setCamera(camOn); peer.send("CAM", if (camOn) "1" else "0")
+            btnCam.image.setImageDrawable(ui.icon(if (camOn) Ic.CAMERA else Ic.BLOCK)); setOff(btnCam, !camOn)
+        }
+        setOff(btnCam, true)
+        btnChat = ui.iconButton(Ic.CHAT, 46, "Chat") { toggleChat() }
+        val btnPause = ui.iconButton(Ic.PAUSE, 46, "Pausar a la vez") { sync?.request("PAUSE") }
+        val btnPlay = ui.iconButton(Ic.PLAY, 46, "Reanudar a la vez") { sync?.request("PLAY") }
+
+        fun slot(b: Ui.IconBtn) = FrameLayout(ctx).apply {
+            addView(b.root, FrameLayout.LayoutParams(dp(49), dp(49), Gravity.CENTER))
+            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+        }
+        val divider = View(ctx).apply { setBackgroundColor(p.line and 0x00FFFFFF or 0x55000000) }
+        val dock = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(slot(btnMic)); addView(slot(btnCam)); addView(slot(btnChat))
+            addView(divider, LinearLayout.LayoutParams(dp(2), dp(28)).apply { setMargins(dp(2), 0, dp(2), 0) })
+            addView(slot(btnPause)); addView(slot(btnPlay))
+        }
+
+        val off = 5
         panel.apply {
             orientation = LinearLayout.VERTICAL; visibility = View.GONE
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(0xF01B1A4B.toInt()) }
-            layoutParams = LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT)
-            addView(status); addView(video); addView(row); addView(chatBox); addView(log)
+            background = ui.raised(p.card, p.line, 28f, p.shadow, 2.5f, off)
+            setPadding(dp(14), dp(14), dp(14 + off), dp(14 + off))
+            layoutParams = LinearLayout.LayoutParams(dp(322), LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+            addView(header)
+            addView(banner, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(videoTile, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(176)).apply { topMargin = dp(12) })
+            addView(chatLog, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(chatRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
         }
 
         root.apply {
@@ -150,12 +247,13 @@ class OverlayController(
     private fun togglePanel() {
         val open = panel.visibility != View.VISIBLE
         panel.visibility = if (open) View.VISIBLE else View.GONE
-        if (open) bubble.text = "🎬" else { chatBox.visibility = View.GONE; setFocusable(false) }
+        if (open) badge.visibility = View.GONE
+        else { chatRow.visibility = View.GONE; setFocusable(false) }
     }
 
     private fun toggleChat() {
-        val open = chatBox.visibility != View.VISIBLE
-        chatBox.visibility = if (open) View.VISIBLE else View.GONE
+        val open = chatRow.visibility != View.VISIBLE
+        chatRow.visibility = if (open) View.VISIBLE else View.GONE
         setFocusable(open)
         if (open) input.requestFocus()
     }
@@ -169,37 +267,78 @@ class OverlayController(
     private fun sendChat() {
         val t = input.text.toString().trim()
         if (t.isEmpty()) return
-        input.setText(""); addLine("Yo: $t"); peer.send("CHAT", t)
+        input.setText(""); addMsg(true, t); peer.send("CHAT", t)
     }
 
-    private fun addLine(s: String) {
-        lines.addLast(s); while (lines.size > 5) lines.removeFirst()
-        log.text = lines.joinToString("\n")
+    private fun addMsg(mine: Boolean, t: String) {
+        msgs.addLast(Msg(mine, t)); while (msgs.size > 4) msgs.removeFirst()
+        chatLog.removeAllViews()
+        msgs.forEach { m ->
+            val b = ui.tv(m.text, 13f, if (m.mine) p.onAccent else p.text, 500, center = false).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat(); setColor(if (m.mine) p.accent else p.softBg)
+                    if (!m.mine) setStroke(dp(1), p.line)
+                }
+                setPadding(dp(12), dp(7), dp(12), dp(7)); maxWidth = dp(230)
+            }
+            chatLog.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = if (m.mine) Gravity.END else Gravity.START; topMargin = dp(4)
+            })
+        }
+        chatLog.visibility = View.VISIBLE
     }
+
+    private fun sendHeart() {
+        peer.send("HEART", "1")
+        flash("Corazón enviado", p.softBg, p.text, 1500)
+    }
+
+    private fun flash(text: String, bg: Int, fg: Int, ms: Long) {
+        banner.text = text; banner.setTextColor(fg)
+        banner.background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(bg) }
+        banner.visibility = View.VISIBLE
+        h.removeCallbacks(hideBanner); h.postDelayed(hideBanner, ms)
+    }
+
+    private val hideBanner = Runnable { banner.visibility = View.GONE }
 
     fun onChat(text: String) {
-        addLine("Pareja: $text")
-        if (panel.visibility != View.VISIBLE) { bubble.text = "💬"; vibrate(60) }
+        addMsg(false, text)
+        if (panel.visibility != View.VISIBLE) { badge.visibility = View.VISIBLE; vibrate(60) }
     }
 
-    fun onRemoteCam(on: Boolean) { video.visibility = if (on) View.VISIBLE else View.GONE }
+    fun onHeart() {
+        if (panel.visibility != View.VISIBLE) badge.visibility = View.VISIBLE
+        flash("Tu pareja te envió un corazón", p.softBg, p.text, 2500); vibrate(120)
+    }
+
+    fun onRemoteCam(on: Boolean) {
+        video.visibility = if (on) View.VISIBLE else View.GONE
+        placeholder.visibility = if (on) View.GONE else View.VISIBLE
+    }
 
     fun onRemoteVideo(t: VideoTrack) { track?.removeSink(video); track = t; t.addSink(video) }
 
+    private fun setBubble(num: String?, color: Int?) {
+        bubbleNum.visibility = if (num == null) View.GONE else View.VISIBLE
+        bubbleLogo.visibility = if (num == null) View.VISIBLE else View.GONE
+        bubbleNum.text = num ?: ""
+        bubbleFace.setColor(color ?: p.card)
+    }
+
     override fun showCountdown(action: String, n: Int) {
         val pause = action == "PAUSE"
-        status.text = (if (pause) "⏸ PAUSA en " else "▶ PLAY en ") + n
-        status.visibility = View.VISIBLE
-        bubble.text = n.toString(); bubbleBg.colors = if (pause) RED else GREEN
+        flash((if (pause) "Pausa en " else "Play en ") + n, if (pause) p.dangerSoft else p.okSoft, if (pause) p.danger else p.ok, 1500)
+        setBubble(n.toString(), if (pause) 0xFFD92D3A.toInt() else 0xFF1F8A4C.toInt())
         vibrate(40)
     }
 
     override fun showGo(action: String) {
-        status.text = if (action == "PAUSE") "⏸ ¡PAUSA YA!" else "▶ ¡PLAY YA!"
-        bubble.text = "¡YA!"; vibrate(300)
-        h.postDelayed({
-            status.visibility = View.GONE; bubble.text = "🎬"; bubbleBg.colors = IDLE
-        }, 2500)
+        val pause = action == "PAUSE"
+        flash(if (pause) "¡Pausa ya!" else "¡Play ya!", if (pause) p.dangerSoft else p.okSoft, if (pause) p.danger else p.ok, 2500)
+        setBubble("¡YA!", if (pause) 0xFFD92D3A.toInt() else 0xFF1F8A4C.toInt())
+        bubbleNum.textSize = 14f; vibrate(300)
+        h.postDelayed({ setBubble(null, null); bubbleNum.textSize = 22f }, 2500)
     }
 
     private fun vibrate(ms: Long) {

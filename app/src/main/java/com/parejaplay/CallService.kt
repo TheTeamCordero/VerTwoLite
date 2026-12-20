@@ -25,7 +25,7 @@ class CallService : Service() {
             this, 1, Intent(this, CallService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE
         )
         val n = Notification.Builder(this, "call")
-            .setSmallIcon(android.R.drawable.ic_menu_call)
+            .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Cine en Pareja activo")
             .setContentText("Toca para abrir")
             .setContentIntent(open)
@@ -44,6 +44,7 @@ class CallService : Service() {
                 "CHAT" -> ov.onChat(payload)
                 "SYNC" -> sync.onRemote(payload)
                 "CAM" -> ov.onRemoteCam(payload == "1")
+                "HEART" -> ov.onHeart()
             }
         }
         peer.addStateListener(stateL)

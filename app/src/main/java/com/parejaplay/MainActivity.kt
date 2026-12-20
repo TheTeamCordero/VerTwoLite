@@ -1,12 +1,14 @@
 package com.parejaplay
 
 import android.Manifest
+import android.animation.ObjectAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -16,23 +18,24 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.animation.LinearInterpolator
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
 import android.widget.EditText
-import android.widget.ImageView
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.parejaplay.net.NtfySignaling
 import com.parejaplay.net.RoomCoordinator
+import com.parejaplay.ui.DoodleView
+import com.parejaplay.ui.Ic
+import com.parejaplay.ui.Theme
+import com.parejaplay.ui.Ui
 
 class MainActivity : Activity() {
     private companion object {
-        val BLUE = 0xFF3A5BD9.toInt()
-        val PURPLE = 0xFF8E3FD1.toInt()
-        val DEEP = 0xFF2B2A6B.toInt()
-        val GRAY = 0xFF6B7280.toInt()
         const val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
         const val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
     }
@@ -42,51 +45,119 @@ class MainActivity : Activity() {
     private val peer get() = (application as App).peer
     private val coord by lazy { RoomCoordinator(peer, NtfySignaling()) }
     private var state = S.HOME
+    private var currentCode = ""
+    private var statusText = ""
+    private var statusError = false
 
+    private lateinit var ui: Ui
     private lateinit var tvStatus: TextView
     private lateinit var secHome: LinearLayout
     private lateinit var secHost: LinearLayout
     private lateinit var secGuest: LinearLayout
     private lateinit var secLive: LinearLayout
-    private lateinit var tvCode: TextView
-    private lateinit var btnShare: Button
+    private lateinit var codeCells: List<TextView>
+    private lateinit var waitingCat: View
     private lateinit var etCode: EditText
+    private lateinit var btnShare: View
+    private var pulse: ObjectAnimator? = null
 
     private val listener: (String) -> Unit = { s ->
         runOnUiThread {
             when (s) {
                 "connected" -> { render(S.LIVE); setStatus("") }
-                "lost" -> setStatus("⚠️ Conexión inestable, reintentando…")
-                "failed" -> { reset(); setStatus("❌ No se pudo conectar. Prueben con la misma red Wi‑Fi.") }
+                "lost" -> setStatus("Conexión inestable, reintentando…")
+                "failed" -> { reset(); setStatus("No se pudo conectar. Prueben con la misma red Wi‑Fi.", true) }
             }
         }
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-    private fun rounded(color: Int, radius: Int, stroke: Int? = null) = GradientDrawable().apply {
-        cornerRadius = dp(radius).toFloat(); setColor(color)
-        if (stroke != null) setStroke(dp(2), stroke)
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        buildUi()
+        peer.addStateListener(listener)
+        render(if (peer.connected) S.LIVE else S.HOME)
     }
 
-    private fun text(t: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
-        text = t; textSize = size; setTextColor(color); gravity = Gravity.CENTER
-        if (bold) typeface = Typeface.DEFAULT_BOLD
-    }
+    /** Se llama al crear y cada vez que cambia el tema (claro/oscuro), conservando el estado de la sesión. */
+    private fun buildUi() {
+        val p = Theme.palette(this)
+        ui = Ui(this, p)
+        pulse?.cancel()
 
-    private fun primary(t: String) = Button(this).apply {
-        text = t; isAllCaps = false; textSize = 16f; setTextColor(Color.WHITE)
-        typeface = Typeface.DEFAULT_BOLD; stateListAnimator = null
-        background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(BLUE, PURPLE))
-            .apply { cornerRadius = dp(28).toFloat() }
-        layoutParams = LinearLayout.LayoutParams(MATCH, dp(56)).apply { topMargin = dp(12) }
-    }
+        window.setBackgroundDrawable(ColorDrawable(p.bgBottom))
+        window.insetsController?.setSystemBarsAppearance(
+            if (p.dark) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        )
 
-    private fun secondary(t: String) = Button(this).apply {
-        text = t; isAllCaps = false; textSize = 16f; setTextColor(PURPLE)
-        typeface = Typeface.DEFAULT_BOLD; stateListAnimator = null
-        background = rounded(Color.WHITE, 28, PURPLE)
-        layoutParams = LinearLayout.LayoutParams(MATCH, dp(56)).apply { topMargin = dp(12) }
+        val root = FrameLayout(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(p.bgTop, p.bgBottom))
+        }
+        root.addView(DoodleView(this, p.doodle), FrameLayout.LayoutParams(MATCH, MATCH))
+
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(content, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        // Botón de tema (sol / luna)
+        val themeBtn = ui.iconButton(if (p.dark) Ic.SUN else Ic.MOON, 44,
+            if (p.dark) "Cambiar a tema claro" else "Cambiar a tema oscuro") {
+            Theme.save(this, if (Theme.isDark(this)) Theme.LIGHT else Theme.DARK)
+            buildUi(); render(state)
+            if (state == S.HOST) setCode(currentCode)
+            setStatus(statusText, statusError)
+        }
+        val themeLp = FrameLayout.LayoutParams(ui.dp(47), ui.dp(47), Gravity.TOP or Gravity.END)
+        root.addView(themeBtn.root, themeLp)
+
+        root.setOnApplyWindowInsetsListener { _, ins ->
+            val bars = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+            content.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            themeLp.topMargin = bars.top + ui.dp(12); themeLp.rightMargin = bars.right + ui.dp(16)
+            themeBtn.root.layoutParams = themeLp
+            WindowInsets.CONSUMED
+        }
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            setPadding(0, ui.dp(56), 0, ui.dp(24))
+        }
+
+        // Cabecera
+        col.addView(ui.iconView(Ic.CLAPPER, 108), LinearLayout.LayoutParams(ui.dp(108), ui.dp(108)))
+        col.addView(ui.tv("Cine en Pareja", 30f, p.text, 800).apply { setPadding(0, ui.dp(18), 0, 0) })
+        col.addView(ui.tv("Vean juntos, aunque estén lejos", 15f, p.textSoft, 400).apply { setPadding(0, ui.dp(6), 0, 0) })
+
+        // Tarjeta principal
+        val off = 6
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ui.raised(p.card, p.line, 28f, p.shadow, 2.5f, off)
+            setPadding(ui.dp(20), ui.dp(20), ui.dp(20 + off), ui.dp(20 + off))
+        }
+        col.addView(card, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+            setMargins(ui.dp(24), ui.dp(30), ui.dp(24), 0)
+        })
+
+        tvStatus = ui.tv("", 14f, p.text, 500).apply {
+            setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10)); visibility = View.GONE
+        }
+        card.addView(tvStatus, LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = ui.dp(6) })
+
+        secHome = section(); secHost = section(); secGuest = section(); secLive = section()
+        buildHome(p); buildHost(p); buildGuest(p); buildLive(p)
+        listOf(secHome, secHost, secGuest, secLive).forEach { card.addView(it) }
+
+        val scroll = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false; addView(col) }
+        content.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+        // Pie
+        val foot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, ui.dp(8), 0, ui.dp(16)) }
+        foot.addView(ui.iconView(Ic.HEART, 14, p.textSoft, p.accent))
+        foot.addView(ui.tv("The Team Cordero", 13f, p.textSoft, 600).apply { setPadding(ui.dp(8), 0, ui.dp(8), 0) })
+        foot.addView(ui.iconView(Ic.HEART, 14, p.textSoft, p.accent))
+        content.addView(foot, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        setContentView(root)
     }
 
     private fun section() = LinearLayout(this).apply {
@@ -94,139 +165,102 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
     }
 
-    override fun onCreate(b: Bundle?) {
-        super.onCreate(b)
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xFF2F4FD8.toInt(), 0xFF6B3FD4.toInt(), 0xFF9C3AC2.toInt())
-            )
-        }
-        root.setOnApplyWindowInsetsListener { v, ins ->
-            val bars = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            WindowInsets.CONSUMED
-        }
-
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-            setPadding(0, dp(24), 0, dp(24))
-        }
-
-        val logo = ImageView(this).apply {
-            setImageResource(R.drawable.logo)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = rounded(Color.WHITE, 28)
-            elevation = dp(6).toFloat()
-        }
-        col.addView(logo, LinearLayout.LayoutParams(dp(96), dp(96)))
-        col.addView(text("Cine en Pareja", 28f, Color.WHITE, true).apply { setPadding(0, dp(16), 0, 0) })
-        col.addView(text("Vean juntos, aunque estén lejos", 14f, 0xCCFFFFFF.toInt()))
-
-        // Tarjeta blanca
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(Color.WHITE, 28)
-            elevation = dp(10).toFloat()
-            setPadding(dp(22), dp(22), dp(22), dp(22))
-        }
-        col.addView(card, LinearLayout.LayoutParams(MATCH, WRAP).apply {
-            setMargins(dp(24), dp(28), dp(24), 0)
-        })
-
-        tvStatus = text("", 14f, DEEP).apply {
-            background = rounded(0xFFF1EEFF.toInt(), 16)
-            setPadding(dp(12), dp(10), dp(12), dp(10)); visibility = View.GONE
-        }
-        card.addView(tvStatus, LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(8) })
-
-        // --- Inicio ---
-        secHome = section()
-        val btnHost = primary("🎬  Crear sala")
-        val btnGuest = secondary("🔑  Unirme con un código")
-        secHome.addView(btnHost); secHome.addView(btnGuest)
-        secHome.addView(text("Uno crea la sala y el otro se une con el código de 6 letras.", 13f, GRAY)
-            .apply { setPadding(0, dp(16), 0, 0) })
-
-        // --- Anfitrión ---
-        secHost = section()
-        tvCode = text("······", 40f, DEEP, true).apply { letterSpacing = 0.15f; setPadding(0, dp(6), 0, dp(6)) }
-        btnShare = primary("📤  Compartir código")
-        secHost.addView(text("Tu código de sala", 14f, GRAY))
-        secHost.addView(tvCode)
-        secHost.addView(text("Envíaselo a tu pareja por WhatsApp o díctaselo.", 13f, GRAY))
-        secHost.addView(btnShare)
-        secHost.addView(secondary("Cancelar").apply { setOnClickListener { reset() } })
-
-        // --- Invitado ---
-        secGuest = section()
-        etCode = EditText(this).apply {
-            hint = "ABC-123"; textSize = 26f; gravity = Gravity.CENTER
-            setTextColor(DEEP); setHintTextColor(0xFF9CA3AF.toInt())
-            typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.15f
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            filters = arrayOf(InputFilter.LengthFilter(7)); isSingleLine = true
-            background = rounded(0xFFF3F4F6.toInt(), 18)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-        }
-        val btnJoin = primary("Conectar")
-        secGuest.addView(text("Escribe el código de tu pareja", 14f, GRAY).apply { setPadding(0, 0, 0, dp(10)) })
-        secGuest.addView(etCode, LinearLayout.LayoutParams(MATCH, WRAP))
-        secGuest.addView(btnJoin)
-        secGuest.addView(secondary("Cancelar").apply { setOnClickListener { reset() } })
-
-        // --- Conectados ---
-        secLive = section()
-        secLive.addView(text("✅", 44f, DEEP))
-        secLive.addView(text("¡Conectados!", 22f, DEEP, true))
-        secLive.addView(text("Abre Claro video y usa la burbuja 🎬 flotante para el chat, la cámara y la pausa sincronizada.", 14f, GRAY)
-            .apply { setPadding(0, dp(8), 0, dp(8)) })
-        secLive.addView(secondary("Terminar sesión").apply { setOnClickListener { reset() } })
-
-        listOf(secHome, secHost, secGuest, secLive).forEach { card.addView(it) }
-
-        val scroll = ScrollView(this).apply { isFillViewport = true; addView(col) }
-        root.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
-        root.addView(text("The Team Cordero", 13f, 0xB3FFFFFF.toInt(), true).apply {
-            letterSpacing = 0.1f; setPadding(0, dp(10), 0, dp(14))
-        }, LinearLayout.LayoutParams(MATCH, WRAP))
-        setContentView(root)
-
-        // --- Acciones ---
-        btnHost.setOnClickListener {
-            if (!ready()) return@setOnClickListener
+    private fun buildHome(p: com.parejaplay.ui.Palette) {
+        secHome.addView(ui.button("Crear sala", Ic.CLAPPER, true) {
+            if (!ready()) return@button
             startSession()
-            tvCode.text = "······"; btnShare.isEnabled = false
+            setCode("")
             render(S.HOST)
             coord.host(
-                onCode = { code -> tvCode.text = fmt(code); btnShare.isEnabled = true },
+                onCode = { code -> setCode(code) },
                 onStatus = { setStatus(it) },
-                onError = { reset(); setStatus(it) }
+                onError = { reset(); setStatus(it, true) }
             )
-        }
-        btnGuest.setOnClickListener {
-            if (!ready()) return@setOnClickListener
+        })
+        secHome.addView(ui.button("Unirme con un código", Ic.KEY, false) {
+            if (!ready()) return@button
             startSession(); etCode.setText(""); render(S.GUEST); etCode.requestFocus()
+        })
+        secHome.addView(ui.tv("Uno crea la sala y el otro se une con el código de 6 letras.", 13f, p.textSoft, 400)
+            .apply { setPadding(ui.dp(4), ui.dp(16), ui.dp(4), 0) })
+    }
+
+    private fun buildHost(p: com.parejaplay.ui.Palette) {
+        waitingCat = ui.iconView(Ic.CAT, 64)
+        secHost.addView(waitingCat, LinearLayout.LayoutParams(ui.dp(64), ui.dp(64)).apply { bottomMargin = ui.dp(8) })
+        secHost.addView(ui.tv("Tu código de sala", 14f, p.textSoft, 600))
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val cells = ArrayList<TextView>()
+        fun cell(): TextView {
+            val c = ui.tv("·", 28f, p.text, 800).apply {
+                background = ui.raised(p.inputBg, p.line, 14f, p.shadow, 2f, 3)
+                setPadding(0, 0, ui.dp(3), ui.dp(3))
+            }
+            cells += c
+            row.addView(c, LinearLayout.LayoutParams(0, ui.dp(58), 1f).apply { setMargins(ui.dp(2), 0, ui.dp(2), 0) })
+            return c
         }
-        btnJoin.setOnClickListener {
-            val code = etCode.text.toString().uppercase().filter { it.isLetterOrDigit() }
-            if (code.length != 6) { setStatus("El código tiene 6 caracteres."); return@setOnClickListener }
-            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
-                .hideSoftInputFromWindow(etCode.windowToken, 0)
-            coord.join(code, onStatus = { setStatus(it) }, onError = { reset(); setStatus(it) })
-        }
-        btnShare.setOnClickListener {
+        repeat(3) { cell() }
+        row.addView(ui.tv("–", 22f, p.textSoft, 700), LinearLayout.LayoutParams(ui.dp(16), WRAP))
+        repeat(3) { cell() }
+        codeCells = cells
+        secHost.addView(row, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = ui.dp(12); bottomMargin = ui.dp(10) })
+
+        secHost.addView(ui.tv("Envíaselo a tu pareja por WhatsApp o díctaselo.", 13f, p.textSoft, 400))
+        btnShare = ui.button("Compartir código", Ic.SEND, true) {
             startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, "🎬 Cine en Pareja: entra a mi sala con el código ${tvCode.text}")
+                putExtra(Intent.EXTRA_TEXT, "Cine en Pareja: entra a mi sala con el código ${fmt(currentCode)}")
             }, "Compartir código"))
         }
+        secHost.addView(btnShare)
+        secHost.addView(ui.button("Cancelar", Ic.CLOSE, false) { reset() })
+    }
 
-        peer.addStateListener(listener)
-        render(if (peer.connected) S.LIVE else S.HOME)
+    private fun buildGuest(p: com.parejaplay.ui.Palette) {
+        secGuest.addView(ui.iconView(Ic.KEY, 56), LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)).apply { bottomMargin = ui.dp(8) })
+        secGuest.addView(ui.tv("Escribe el código de tu pareja", 14f, p.textSoft, 600).apply { setPadding(0, 0, 0, ui.dp(12)) })
+        etCode = EditText(this).apply {
+            hint = "ABC-123"; textSize = 28f; gravity = Gravity.CENTER
+            setTextColor(p.text); setHintTextColor(p.textSoft and 0x00FFFFFF or 0x66000000)
+            typeface = ui.font(800); letterSpacing = 0.15f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            filters = arrayOf(InputFilter.LengthFilter(7)); isSingleLine = true
+            background = ui.raised(p.inputBg, p.line, 18f, null, 2f)
+            setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14))
+        }
+        secGuest.addView(etCode, LinearLayout.LayoutParams(MATCH, WRAP))
+        secGuest.addView(ui.button("Conectar", Ic.HEART, true) {
+            val code = etCode.text.toString().uppercase().filter { it.isLetterOrDigit() }
+            if (code.length != 6) { setStatus("El código tiene 6 caracteres.", true); return@button }
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .hideSoftInputFromWindow(etCode.windowToken, 0)
+            coord.join(code, onStatus = { setStatus(it) }, onError = { reset(); setStatus(it, true) })
+        })
+        secGuest.addView(ui.button("Cancelar", Ic.CLOSE, false) { reset() })
+    }
+
+    private fun buildLive(p: com.parejaplay.ui.Palette) {
+        secLive.addView(ui.logoView(130), LinearLayout.LayoutParams(ui.dp(130), ui.dp(130)))
+        secLive.addView(ui.tv("¡Conectados!", 24f, p.text, 800).apply { setPadding(0, ui.dp(4), 0, 0) })
+        secLive.addView(ui.tv("Abre Claro video y usa la burbuja flotante para el chat, la cámara y la pausa sincronizada.", 14f, p.textSoft, 400)
+            .apply { setPadding(ui.dp(4), ui.dp(8), ui.dp(4), ui.dp(14)) })
+
+        val legend = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        listOf(Ic.MIC to "Mic", Ic.CAMERA to "Cámara", Ic.CHAT to "Chat", Ic.PAUSE to "Pausa").forEach { (ic, name) ->
+            val item = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+            item.addView(ui.iconView(ic, 34), LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)))
+            item.addView(ui.tv(name, 11f, p.textSoft, 600).apply { setPadding(0, ui.dp(4), 0, 0) })
+            legend.addView(item, LinearLayout.LayoutParams(0, WRAP, 1f))
+        }
+        secLive.addView(legend, LinearLayout.LayoutParams(MATCH, WRAP))
+        secLive.addView(ui.button("Terminar sesión", Ic.CLOSE, false) { reset() })
+    }
+
+    override fun onConfigurationChanged(c: Configuration) {
+        super.onConfigurationChanged(c)
+        if (Theme.saved(this) == Theme.AUTO) { buildUi(); render(state); if (state == S.HOST) setCode(currentCode); setStatus(statusText, statusError) }
     }
 
     override fun onResume() {
@@ -235,10 +269,22 @@ class MainActivity : Activity() {
         else if (state != S.LIVE && peer.connected) render(S.LIVE)
     }
 
-    private fun fmt(code: String) = code.substring(0, 3) + "-" + code.substring(3)
+    private fun fmt(code: String) = if (code.length == 6) code.substring(0, 3) + "-" + code.substring(3) else code
 
-    private fun setStatus(t: String) {
+    private fun setCode(code: String) {
+        currentCode = code
+        codeCells.forEachIndexed { i, c -> c.text = code.getOrNull(i)?.toString() ?: "·" }
+        btnShare.isEnabled = code.length == 6
+        btnShare.alpha = if (code.length == 6) 1f else 0.5f
+    }
+
+    private fun setStatus(t: String, error: Boolean = false) {
+        statusText = t; statusError = error
+        val p = Theme.palette(this)
         tvStatus.text = t
+        tvStatus.setTextColor(if (error) p.danger else p.text)
+        tvStatus.background = ui.raised(if (error) p.dangerSoft else p.softBg, if (error) p.danger else p.softLine, 16f, null, 1.5f)
+        tvStatus.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10))
         tvStatus.visibility = if (t.isEmpty()) View.GONE else View.VISIBLE
     }
 
@@ -248,6 +294,13 @@ class MainActivity : Activity() {
         secHost.visibility = if (s == S.HOST) View.VISIBLE else View.GONE
         secGuest.visibility = if (s == S.GUEST) View.VISIBLE else View.GONE
         secLive.visibility = if (s == S.LIVE) View.VISIBLE else View.GONE
+        pulse?.cancel()
+        if (s == S.HOST) {
+            pulse = ObjectAnimator.ofFloat(waitingCat, View.ALPHA, 1f, 0.45f).apply {
+                duration = 900; repeatMode = ObjectAnimator.REVERSE; repeatCount = ObjectAnimator.INFINITE
+                interpolator = LinearInterpolator(); start()
+            }
+        }
     }
 
     private fun reset() {
@@ -274,5 +327,5 @@ class MainActivity : Activity() {
         return true
     }
 
-    override fun onDestroy() { peer.removeStateListener(listener); super.onDestroy() }
+    override fun onDestroy() { pulse?.cancel(); peer.removeStateListener(listener); super.onDestroy() }
 }
