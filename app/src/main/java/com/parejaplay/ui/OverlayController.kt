@@ -308,10 +308,10 @@ class OverlayController(
         renderChat()
     }
 
-    private val lifeMs = 7000L
+    private val lifeMs: Long = 7000L
 
     /** Quita los mensajes viejos para que no tapen la película. */
-    private val prune = Runnable {
+    private val prune: Runnable = Runnable {
         val now = System.currentTimeMillis()
         msgs.removeAll { now - it.at >= lifeMs }
         renderChat()
@@ -350,7 +350,7 @@ class OverlayController(
         h.removeCallbacks(hideBanner); h.postDelayed(hideBanner, ms)
     }
 
-    private val hideBanner = Runnable { banner.visibility = View.GONE }
+    private val hideBanner: Runnable = Runnable { banner.visibility = View.GONE }
 
     fun onChat(text: String) {
         addMsg(false, text)
