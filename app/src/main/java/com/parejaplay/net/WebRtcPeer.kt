@@ -1,12 +1,14 @@
 package com.parejaplay.net
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.os.Handler
 import android.os.Looper
 import com.parejaplay.domain.Handshake
 import com.parejaplay.domain.LinkState
 import com.parejaplay.domain.Protocol
 import org.webrtc.*
+import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -29,6 +31,9 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
     @Volatile private var gatherTimeout: Runnable? = null
     @Volatile private var generation = 0
     @Volatile private var up = false
+    @Volatile private var remoteAudio: AudioTrack? = null
+    @Volatile private var playbackGain = 3.0
+    private var localSink: VideoSink? = null
     private val stateListeners = CopyOnWriteArrayList<(LinkState) -> Unit>()
 
     override var onRemoteVideo: ((VideoTrack) -> Unit)? = null
@@ -38,7 +43,18 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(ctx.applicationContext).createInitializationOptions()
         )
+        // La voz de la pareja sale como "multimedia" (altavoz y botones de volumen normales),
+        // no como llamada telefónica (auricular, volumen aparte y muy bajo).
+        val adm = JavaAudioDeviceModule.builder(ctx.applicationContext)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .createAudioDeviceModule()
         factory = PeerConnectionFactory.builder()
+            .setAudioDeviceModule(adm)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
             .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
             .createPeerConnectionFactory()
@@ -86,6 +102,17 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
     // ---- Medios locales ----
 
     override fun setMic(on: Boolean) { audioTrack.setEnabled(on) }
+
+    override fun setPlaybackGain(gain: Double) {
+        playbackGain = gain.coerceIn(0.0, 10.0)
+        remoteAudio?.setVolume(playbackGain)
+    }
+
+    override fun setLocalPreview(sink: VideoSink?) {
+        localSink?.let { videoTrack.removeSink(it) }
+        localSink = sink
+        sink?.let { videoTrack.addSink(it) }
+    }
 
     override fun setCamera(on: Boolean): Boolean {
         val active = if (on) camera.start() else { camera.stop(); false }
@@ -203,7 +230,9 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {
                 val t = r?.track()
-                if (gen == generation && t is VideoTrack) main.post { onRemoteVideo?.invoke(t) }
+                if (gen != generation) return
+                if (t is VideoTrack) main.post { onRemoteVideo?.invoke(t) }
+                if (t is AudioTrack) { remoteAudio = t; t.setVolume(playbackGain) }
             }
         })!!
         p.addTrack(audioTrack, listOf("s"))
@@ -230,6 +259,7 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
         camera.stop()
         videoTrack.setEnabled(false)
         audioTrack.setEnabled(true)
+        remoteAudio = null
         try { dc?.close(); dc?.dispose() } catch (e: Exception) { }
         dc = null
         try { pc?.close(); pc?.dispose() } catch (e: Exception) { }

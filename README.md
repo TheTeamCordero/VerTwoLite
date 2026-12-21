@@ -29,3 +29,8 @@ Usen audífonos para evitar eco.
 - **Permisos**: solo el micrófono y "mostrar sobre otras apps" son obligatorios; cámara y notificaciones son opcionales.
 - **Arquitectura (SOLID)**: contratos en `domain/` (`CallControls`, `LinkStateSource`, `Handshake`, `SyncChannel`, `PlaybackSync`…), `WebRtcPeer` separado de `CameraSource`, chat en `ChatBuffer` (lógica pura), `OverlayController` solo gestiona la ventana.
 - **APK liviano**: el workflow también genera `ParejaPlay-APK-liviano` (release con R8, firmado con llave de debug).
+
+## v4.1
+- **Volumen**: la voz de tu pareja ahora sale como multimedia (por el altavoz y con los botones de volumen normales), no como llamada (auricular, muy bajo). Barra "Volumen" en el panel: 0 a 6 veces, empieza en 50 %.
+- **Vista tipo videollamada**: tu pareja arriba y tú abajo en dos recuadros con esquinas redondeadas.
+- El tirador de tamaño ya no se solapa con el botón del micrófono.

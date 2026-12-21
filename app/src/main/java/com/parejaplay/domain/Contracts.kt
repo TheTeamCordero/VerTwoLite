@@ -52,6 +52,9 @@ interface PlaybackSync {
 interface CallControls {
     fun setMic(on: Boolean)
     fun setCamera(on: Boolean): Boolean
+
+    /** Volumen con el que suena la pareja (1.0 = normal, hasta 10.0 = amplificado). */
+    fun setPlaybackGain(gain: Double)
 }
 
 /** Quien informa del estado del enlace. */

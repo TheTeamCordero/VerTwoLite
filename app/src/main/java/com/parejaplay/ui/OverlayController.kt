@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -22,6 +23,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.Toast
 import com.parejaplay.domain.PlayAction
 import com.parejaplay.domain.PlaybackSync
@@ -55,6 +57,7 @@ class OverlayController(
         const val CHAT_MAX = 3
         const val CHAT_MAX_CHARS = 200
         const val PEEK_MS = 6000L
+        const val MAX_GAIN = 6.0
         const val COLOR_PAUSE = 0xFFD92D3A.toInt()
         const val COLOR_PLAY = 0xFF1F8A4C.toInt()
     }
@@ -98,7 +101,12 @@ class OverlayController(
     private val statusDotBg = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(p.ok) }
     private val statusDot = View(ctx).apply { background = statusDotBg }
     private val statusText = ui.tv("Conectados", 11f, p.textSoft, 600, center = false)
-    private val videoTile = FrameLayout(ctx)
+    private val videoTile = LinearLayout(ctx)
+    private val partnerTile = FrameLayout(ctx)
+    private val selfTile = FrameLayout(ctx)
+    private val selfVideo = SurfaceViewRenderer(ctx)
+    private val selfPlaceholder = LinearLayout(ctx)
+    private val volumeBar = SeekBar(ctx)
     private val video = SurfaceViewRenderer(ctx)
     private val placeholder = LinearLayout(ctx)
     private val chatLog = LinearLayout(ctx)
@@ -151,30 +159,70 @@ class OverlayController(
     }
 
     init {
-        // Cámara de la pareja. Las esquinas redondeadas las pone RoundedMask (foreground del contenedor).
+        // Dos recuadros apilados, como en una videollamada: tu pareja arriba y tú abajo.
+        // Las esquinas redondeadas las pone RoundedMask (foreground del contenedor).
         video.init(peer.eglContext, null)
         video.setMirror(false)
         video.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
         video.setZOrderMediaOverlay(true)
         video.visibility = View.GONE
+        selfVideo.init(peer.eglContext, null)
+        selfVideo.setMirror(true)
+        selfVideo.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+        selfVideo.setZOrderMediaOverlay(true)
+        selfVideo.visibility = View.GONE
 
-        placeholder.apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-            background = GradientDrawable().apply { cornerRadius = dp(TILE_RADIUS_DP).toFloat(); setColor(p.softBg) }
-            addView(ui.iconView(Ic.CAT, 64))
-            addView(ui.tv("Cámara apagada", 12f, p.textSoft, 600).apply { setPadding(0, dp(8), 0, 0) })
+        fun emptyTile(l: LinearLayout, label: String): LinearLayout {
+            l.orientation = LinearLayout.VERTICAL
+            l.gravity = Gravity.CENTER
+            l.setBackgroundColor(p.softBg)
+            l.addView(ui.iconView(Ic.CAT, 48))
+            l.addView(ui.tv(label, 12f, p.textSoft, 600).apply { setPadding(0, dp(4), 0, 0) })
+            return l
         }
-
-        val nameChip = ui.tv("Tu pareja", 11f, 0xFFFFFFFF.toInt(), 700).apply {
+        fun chip(text: String) = ui.tv(text, 11f, 0xFFFFFFFF.toInt(), 700).apply {
             background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0x99000000.toInt()) }
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        fun chipLp() = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.START or Gravity.BOTTOM).apply { setMargins(dp(10), 0, 0, dp(8)) }
+
+        partnerTile.apply {
+            addView(emptyTile(placeholder, "Cámara apagada"), FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(video, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(chip("Tu pareja"), chipLp())
+        }
+        selfTile.apply {
+            addView(emptyTile(selfPlaceholder, "Tu cámara"), FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(selfVideo, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(chip("Tú"), chipLp())
+        }
+        videoTile.apply {
+            orientation = LinearLayout.VERTICAL
+            addView(partnerTile, LinearLayout.LayoutParams(MATCH, 0, 1f))
+            addView(View(ctx).apply { setBackgroundColor(p.line) }, LinearLayout.LayoutParams(MATCH, dp(2)))
+            addView(selfTile, LinearLayout.LayoutParams(MATCH, 0, 1f))
+            foreground = RoundedMask(dp(TILE_RADIUS_DP).toFloat(), p.card, p.line, dp(2).toFloat())
         }
 
-        videoTile.apply {
-            addView(placeholder, FrameLayout.LayoutParams(MATCH, MATCH))
-            addView(video, FrameLayout.LayoutParams(MATCH, MATCH))
-            addView(nameChip, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.START or Gravity.BOTTOM).apply { setMargins(dp(10), 0, 0, dp(10)) })
-            foreground = RoundedMask(dp(TILE_RADIUS_DP).toFloat(), p.card, p.line, dp(2).toFloat())
+        // Barra de volumen de la llamada (0 a 6 veces; 50 % = 3 veces, porque la voz suele llegar baja)
+        volumeBar.apply {
+            max = 100
+            progress = prefs.getInt("vol", 50)
+            contentDescription = "Volumen de la llamada"
+            progressTintList = ColorStateList.valueOf(p.accent)
+            thumbTintList = ColorStateList.valueOf(p.accent)
+            progressBackgroundTintList = ColorStateList.valueOf(p.softLine)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) { applyVolume(v) }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) { prefs.edit().putInt("vol", progress).apply() }
+            })
+        }
+        applyVolume(volumeBar.progress)
+        val volumeRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(ui.tv("Volumen", 12f, p.textSoft, 600, center = false), LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(6) })
+            addView(volumeBar, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
 
         // Cabecera (botones de 48 dp de toque)
@@ -251,14 +299,15 @@ class OverlayController(
         panel.apply {
             orientation = LinearLayout.VERTICAL
             background = ui.raised(p.card, p.line, 28f, p.shadow, 2.5f, off)
-            setPadding(dp(14), dp(14), dp(14 + off), dp(14 + off))
+            setPadding(dp(14), dp(14), dp(14 + off), dp(14 + off + 14)) // franja inferior: tirador de tamaño
             layoutParams = FrameLayout.LayoutParams(dp(PANEL_W_DP), WRAP)
             addView(header)
             addView(banner, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
-            addView(videoTile, LinearLayout.LayoutParams(MATCH, dp(176)).apply { topMargin = dp(12) })
+            addView(videoTile, LinearLayout.LayoutParams(MATCH, dp(236)).apply { topMargin = dp(12) })
             addView(chatLog, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
             addView(chatRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
-            addView(dock, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(12) })
+            addView(volumeRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+            addView(dock, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
         }
 
         root.apply {
@@ -271,10 +320,10 @@ class OverlayController(
         // Ventana redimensionable: arrastra el tirador de la esquina inferior izquierda
         val grip = ui.iconView(Ic.GRIP, 18, p.textSoft).apply {
             contentDescription = "Cambiar tamaño"
-            setPadding(dp(9), dp(9), dp(9), dp(9))
+            setPadding(dp(5), dp(5), dp(5), dp(5))
         }
         host.addView(panel)
-        host.addView(grip, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.BOTTOM or Gravity.START))
+        host.addView(grip, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.BOTTOM or Gravity.START).apply { leftMargin = dp(4); bottomMargin = dp(3) })
         scaleBox.addView(host)
         scaleBox.scale = winScale
         scaleBox.visibility = View.GONE
@@ -345,10 +394,14 @@ class OverlayController(
         if (sinkAttached) track?.removeSink(video)
         sinkAttached = false
         track = null
+        peer.setLocalPreview(null)
         video.release()
+        selfVideo.release()
     }
 
-    private fun panelHeightPx(): Int = if (host.height > 0) host.height else dp(430)
+    private fun applyVolume(v: Int) { peer.setPlaybackGain(v / 100.0 * MAX_GAIN) }
+
+    private fun panelHeightPx(): Int = if (host.height > 0) host.height else dp(540)
 
     /** Escala máxima para que el panel (y la burbuja) quepan siempre en la pantalla actual. */
     private fun maxScale(): Float {
@@ -479,10 +532,18 @@ class OverlayController(
             return
         }
         camOn = peer.setCamera(!camOn)
+        setSelfPreview(camOn)
         peer.send(Protocol.CAM, if (camOn) "1" else "0")
         btnCam.image.setImageDrawable(ui.icon(if (camOn) Ic.CAMERA else Ic.BLOCK))
         btnCam.root.contentDescription = if (camOn) "Cámara encendida" else "Cámara apagada"
         setOff(btnCam, !camOn)
+    }
+
+    /** Tu cámara solo se dibuja mientras está encendida. */
+    private fun setSelfPreview(on: Boolean) {
+        selfVideo.visibility = if (on) View.VISIBLE else View.GONE
+        selfPlaceholder.visibility = if (on) View.GONE else View.VISIBLE
+        peer.setLocalPreview(if (on) selfVideo else null)
     }
 
     fun onRemoteCam(on: Boolean) {
