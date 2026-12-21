@@ -34,3 +34,6 @@ Usen audífonos para evitar eco.
 - **Volumen**: la voz de tu pareja ahora sale como multimedia (por el altavoz y con los botones de volumen normales), no como llamada (auricular, muy bajo). Barra "Volumen" en el panel: 0 a 6 veces, empieza en 50 %.
 - **Vista tipo videollamada**: tu pareja arriba y tú abajo en dos recuadros con esquinas redondeadas.
 - El tirador de tamaño ya no se solapa con el botón del micrófono.
+
+## v4.2
+- **Panel recortado de la burbuja**: la ventana flotante tomaba el ancho del círculo (el `LinearLayout` vertical da `MATCH_PARENT` de ancho por defecto a sus hijos) y cortaba el panel por la izquierda. Ahora el panel tiene medidas explícitas.

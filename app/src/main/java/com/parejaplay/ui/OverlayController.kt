@@ -314,7 +314,9 @@ class OverlayController(
             orientation = LinearLayout.VERTICAL; gravity = Gravity.END
             addView(bubble)
             addView(peek, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END; topMargin = dp(6) })
-            addView(scaleBox)
+            // Con medidas explícitas: el valor por defecto de un LinearLayout vertical es MATCH_PARENT de ancho,
+            // y con la ventana en WRAP_CONTENT eso encogía todo al ancho de la burbuja y recortaba el panel.
+            addView(scaleBox, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END })
         }
 
         // Ventana redimensionable: arrastra el tirador de la esquina inferior izquierda
