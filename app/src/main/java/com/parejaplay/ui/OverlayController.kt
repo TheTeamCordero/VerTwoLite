@@ -1,6 +1,5 @@
 package com.parejaplay.ui
 
-import android.Manifest
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.pm.PackageManager
@@ -8,6 +7,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.Manifest
 import android.os.Handler
 import android.os.Looper
 import android.text.InputFilter
@@ -25,10 +25,14 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Toast
+import com.parejaplay.audio.Sound
+import com.parejaplay.audio.SoundEffectManager
+import com.parejaplay.domain.BubbleSize
 import com.parejaplay.domain.PlayAction
 import com.parejaplay.domain.PlaybackSync
 import com.parejaplay.domain.Protocol
 import com.parejaplay.domain.SyncUi
+import com.parejaplay.domain.UserSettings
 import com.parejaplay.net.CallSession
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -36,13 +40,17 @@ import org.webrtc.VideoTrack
 import kotlin.math.abs
 
 /**
- * Burbuja flotante + panel de videollamada (cámara con esquinas redondeadas, controles, chat, pausa/play sincronizado).
- * Solo se ocupa de la ventana flotante: la lógica de red vive en CallSession y la de chat en ChatBuffer.
+ * Burbuja flotante + panel de videollamada. Solo se ocupa de la ventana y de dibujar: la red vive en CallSession,
+ * el chat en ChatBuffer y los sonidos en SoundEffectManager. Todo lo que cambia (micrófono, cámara, pantalla,
+ * lo mismo de la pareja) está en un único ViewState y se pinta en un solo render().
  */
 class OverlayController(
     private val ctx: Context,
     private val peer: CallSession,
-    private val onStop: () -> Unit
+    private val fx: SoundEffectManager,
+    settings: UserSettings,
+    private val onStop: () -> Unit,
+    private val onShareToggle: (Boolean) -> Unit
 ) : SyncUi {
     var sync: PlaybackSync? = null
 
@@ -52,6 +60,7 @@ class OverlayController(
         const val PANEL_W_DP = 336
         const val MIN_SCALE = 0.55f
         const val MAX_SCALE = 1.5f
+        const val COMPACT_SCALE = 0.6f
         const val TILE_RADIUS_DP = 22
         const val CHAT_LIFE_MS = 7000L
         const val CHAT_MAX = 3
@@ -62,6 +71,16 @@ class OverlayController(
         const val COLOR_PLAY = 0xFF1F8A4C.toInt()
     }
 
+    /** Todo lo que cambia en pantalla. Se modifica con update() y se pinta en render(). */
+    private data class ViewState(
+        val micOn: Boolean = true,
+        val camOn: Boolean = false,
+        val sharing: Boolean = false,
+        val remoteMicOn: Boolean = true,
+        val remoteCamOn: Boolean = false,
+        val remoteSharing: Boolean = false
+    )
+
     private val p = Theme.palette(ctx)
     private val ui = Ui(ctx, p)
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -71,6 +90,22 @@ class OverlayController(
     private val h = Handler(Looper.getMainLooper())
     private val chat = ChatBuffer(CHAT_MAX, CHAT_LIFE_MS)
     private fun dp(v: Int) = ui.dp(v)
+
+    private var st = ViewState()
+    private var bubbleDp = settings.bubble.dp
+
+    // --- Insignia de micrófono silenciado (arriba a la derecha de cada recuadro) ---
+    private fun micBadge(): FrameLayout {
+        val f = FrameLayout(ctx)
+        f.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(p.card); setStroke(dp(2), p.danger) }
+        f.visibility = View.GONE
+        f.contentDescription = "Micrófono silenciado"
+        f.addView(ui.iconView(Ic.MIC, 16, p.danger, p.dangerSoft), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+        f.addView(ui.iconView(Ic.SLASH, 22, p.danger), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+        return f
+    }
+    private val partnerMic = micBadge()
+    private val selfMic = micBadge()
 
     // --- Burbuja ---
     private val bubbleBg = ui.raised(p.card, p.line, 0f, p.accentShadow, 2.5f, 4, oval = true)
@@ -88,7 +123,6 @@ class OverlayController(
         addView(bubbleLogo, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
         addView(bubbleNum, FrameLayout.LayoutParams(MATCH, MATCH))
         addView(badge, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.TOP or Gravity.END).apply { topMargin = dp(2); rightMargin = dp(6) })
-        layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { gravity = Gravity.END }
     }
 
     // --- Panel ---
@@ -104,15 +138,21 @@ class OverlayController(
     private val videoTile = LinearLayout(ctx)
     private val partnerTile = FrameLayout(ctx)
     private val selfTile = FrameLayout(ctx)
-    private val selfVideo = SurfaceViewRenderer(ctx)
+    private val video = SurfaceViewRenderer(ctx)        // cámara de la pareja
+    private val screenVideo = SurfaceViewRenderer(ctx)  // pantalla de la pareja
+    private val placeholder = LinearLayout(ctx)
+    private val selfVideo = SurfaceViewRenderer(ctx)    // tu cámara
+    private val selfScreen = SurfaceViewRenderer(ctx)   // tu pantalla transmitida
     private val selfPlaceholder = LinearLayout(ctx)
     private val volumeBar = SeekBar(ctx)
-    private val video = SurfaceViewRenderer(ctx)
-    private val placeholder = LinearLayout(ctx)
+    private val screenVolBar = SeekBar(ctx)
+    private val volumeRow = LinearLayout(ctx)
+    private val screenVolRow = LinearLayout(ctx)
     private val chatLog = LinearLayout(ctx)
     private val chatRow = LinearLayout(ctx)
     private val input = EditText(ctx)
     private val root = LinearLayout(ctx)
+    private val grip = ui.iconView(Ic.GRIP, 18, p.textSoft)
     private val peek = ui.tv("", 12f, p.text, 600, center = false).apply {
         visibility = View.GONE
         maxLines = 2; ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(220)
@@ -126,15 +166,18 @@ class OverlayController(
     private val hideBanner: Runnable = Runnable { banner.visibility = View.GONE }
     private val hidePeek: Runnable = Runnable { peek.visibility = View.GONE }
 
-    private var track: VideoTrack? = null
-    private var sinkAttached = false
-    private var remoteCamOn = false
+    private var camTrack: VideoTrack? = null
+    private var camSink = false
+    private var scrTrack: VideoTrack? = null
+    private var scrSink = false
+    private var selfCamPreview = false
+    private var selfScrPreview = false
+    private var camIconOn: Boolean? = null
     private var shown = false
-    private var micOn = true
-    private var camOn = false
 
     private lateinit var btnMic: Ui.IconBtn
     private lateinit var btnCam: Ui.IconBtn
+    private lateinit var btnShare: Ui.IconBtn
     private lateinit var btnChat: Ui.IconBtn
 
     // FLAG_NOT_TOUCH_MODAL: aunque la ventana tome el foco (para el teclado), los toques fuera de ella siguen llegando a la película.
@@ -158,43 +201,56 @@ class OverlayController(
         b.face.setColor(if (off) p.dangerSoft else p.softBg)
     }
 
-    init {
-        // Dos recuadros apilados, como en una videollamada: tu pareja arriba y tú abajo.
-        // Las esquinas redondeadas las pone RoundedMask (foreground del contenedor).
-        video.init(peer.eglContext, null)
-        video.setMirror(false)
-        video.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-        video.setZOrderMediaOverlay(true)
-        video.visibility = View.GONE
-        selfVideo.init(peer.eglContext, null)
-        selfVideo.setMirror(true)
-        selfVideo.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-        selfVideo.setZOrderMediaOverlay(true)
-        selfVideo.visibility = View.GONE
+    private fun update(change: (ViewState) -> ViewState) {
+        st = change(st)
+        render()
+    }
 
-        fun emptyTile(l: LinearLayout, label: String): LinearLayout {
+    private fun initRenderer(r: SurfaceViewRenderer, fit: Boolean, mirror: Boolean) {
+        r.init(peer.eglContext, null)
+        r.setMirror(mirror)
+        r.setScalingType(if (fit) RendererCommon.ScalingType.SCALE_ASPECT_FIT else RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+        r.setZOrderMediaOverlay(true)
+        r.visibility = View.GONE
+    }
+
+    init {
+        // Cuatro lienzos de video; solo se ven (y solo gastan) los que están en uso.
+        initRenderer(video, false, false)
+        initRenderer(screenVideo, true, false)
+        initRenderer(selfVideo, false, true)
+        initRenderer(selfScreen, true, false)
+
+        fun emptyTile(l: LinearLayout, label: String) {
             l.orientation = LinearLayout.VERTICAL
             l.gravity = Gravity.CENTER
             l.setBackgroundColor(p.softBg)
             l.addView(ui.iconView(Ic.CAT, 48))
             l.addView(ui.tv(label, 12f, p.textSoft, 600).apply { setPadding(0, dp(4), 0, 0) })
-            return l
         }
         fun chip(text: String) = ui.tv(text, 11f, 0xFFFFFFFF.toInt(), 700).apply {
             background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0x99000000.toInt()) }
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         fun chipLp() = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.START or Gravity.BOTTOM).apply { setMargins(dp(10), 0, 0, dp(8)) }
+        fun micLp() = FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) }
 
+        // Arriba la pareja, abajo tú. Cada recuadro muestra: pantalla > cámara > gatito.
+        emptyTile(placeholder, "Cámara apagada")
+        emptyTile(selfPlaceholder, "Tu cámara")
         partnerTile.apply {
-            addView(emptyTile(placeholder, "Cámara apagada"), FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(placeholder, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(video, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(screenVideo, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(chip("Tu pareja"), chipLp())
+            addView(partnerMic, micLp())
         }
         selfTile.apply {
-            addView(emptyTile(selfPlaceholder, "Tu cámara"), FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(selfPlaceholder, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(selfVideo, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(selfScreen, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(chip("Tú"), chipLp())
+            addView(selfMic, micLp())
         }
         videoTile.apply {
             orientation = LinearLayout.VERTICAL
@@ -204,35 +260,51 @@ class OverlayController(
             foreground = RoundedMask(dp(TILE_RADIUS_DP).toFloat(), p.card, p.line, dp(2).toFloat())
         }
 
-        // Barra de volumen de la llamada (0 a 6 veces; 50 % = 3 veces, porque la voz suele llegar baja)
+        // Volumen de la voz de la pareja (0 a 6 veces; así llega mucho más fuerte)
         volumeBar.apply {
             max = 100
-            progress = prefs.getInt("vol", 50)
-            contentDescription = "Volumen de la llamada"
-            progressTintList = ColorStateList.valueOf(p.accent)
-            thumbTintList = ColorStateList.valueOf(p.accent)
-            progressBackgroundTintList = ColorStateList.valueOf(p.softLine)
+            progress = settings.voiceLevel.voice
+            contentDescription = "Volumen de la voz"
+            styleBar(this)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) { applyVolume(v) }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) { prefs.edit().putInt("vol", progress).apply() }
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
         applyVolume(volumeBar.progress)
-        val volumeRow = LinearLayout(ctx).apply {
+        volumeRow.apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(ui.tv("Volumen", 12f, p.textSoft, 600, center = false), LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(6) })
+            addView(ui.tv("Voz", 12f, p.textSoft, 600, center = false), LinearLayout.LayoutParams(dp(58), WRAP))
             addView(volumeBar, LinearLayout.LayoutParams(0, dp(48), 1f))
+        }
+
+        // Volumen del sonido de la pantalla de la pareja: se lo pide a ella, que lo ajusta antes de enviarlo
+        screenVolBar.apply {
+            max = 100
+            progress = settings.screenLevel.screen
+            contentDescription = "Volumen de la pantalla de tu pareja"
+            styleBar(this)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) {}
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) { peer.send(Protocol.SVOL, progress.toString()) }
+            })
+        }
+        screenVolRow.apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
+            addView(ui.tv("Pantalla", 12f, p.textSoft, 600, center = false), LinearLayout.LayoutParams(dp(58), WRAP))
+            addView(screenVolBar, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
 
         // Cabecera (botones de 48 dp de toque)
         val titleCol = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             addView(ui.tv("Cine en Pareja", 14f, p.text, 800, center = false).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-            val st = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(3), 0, 0) }
-            st.addView(statusDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
-            st.addView(statusText)
-            addView(st)
+            val sl = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(3), 0, 0) }
+            sl.addView(statusDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) })
+            sl.addView(statusText)
+            addView(sl)
         }
         val btnHeart = ui.iconButton(Ic.HEART, 45, "Enviar un corazón") { sendHeart() }
         val btnHide = ui.iconButton(Ic.WINDOW, 45, "Ocultar panel") { togglePanel() }
@@ -270,27 +342,27 @@ class OverlayController(
             addView(btnSend.root, LinearLayout.LayoutParams(dp(48), dp(48)).apply { leftMargin = dp(8) })
         }
 
-        // Barra de controles
-        btnMic = ui.iconButton(Ic.MIC, 46, "Micrófono activado") {
-            micOn = !micOn; peer.setMic(micOn)
-            btnMic.slash.visibility = if (micOn) View.GONE else View.VISIBLE
-            btnMic.root.contentDescription = if (micOn) "Micrófono activado" else "Micrófono silenciado"
-            setOff(btnMic, !micOn)
+        // Barra de controles: micrófono, cámara, PANTALLA (en medio), chat | pausa, play
+        btnMic = ui.iconButton(Ic.MIC, 44, "Micrófono activado") {
+            val on = !st.micOn
+            peer.setMic(on)
+            peer.send(Protocol.MIC, if (on) "1" else "0")
+            update { it.copy(micOn = on) }
         }
-        btnCam = ui.iconButton(Ic.BLOCK, 46, "Cámara apagada") { toggleCamera() }
-        setOff(btnCam, true)
-        btnChat = ui.iconButton(Ic.CHAT, 46, "Chat") { toggleChat() }
-        val btnPause = ui.iconButton(Ic.PAUSE, 46, "Pausar a la vez") { sync?.request(PlayAction.PAUSE) }
-        val btnPlay = ui.iconButton(Ic.PLAY, 46, "Reanudar a la vez") { sync?.request(PlayAction.PLAY) }
+        btnCam = ui.iconButton(Ic.BLOCK, 44, "Cámara apagada") { toggleCamera() }
+        btnShare = ui.iconButton(Ic.SHARE, 44, "Compartir pantalla") { onShareToggle(!st.sharing) }
+        btnChat = ui.iconButton(Ic.CHAT, 44, "Chat") { toggleChat() }
+        val btnPause = ui.iconButton(Ic.PAUSE, 44, "Pausar a la vez") { sync?.request(PlayAction.PAUSE) }
+        val btnPlay = ui.iconButton(Ic.PLAY, 44, "Reanudar a la vez") { sync?.request(PlayAction.PLAY) }
 
         fun slot(b: Ui.IconBtn) = FrameLayout(ctx).apply {
-            addView(b.root, FrameLayout.LayoutParams(dp(49), dp(49), Gravity.CENTER))
+            addView(b.root, FrameLayout.LayoutParams(dp(47), dp(47), Gravity.CENTER))
             layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
         }
         val divider = View(ctx).apply { setBackgroundColor(p.line and 0x00FFFFFF or 0x55000000) }
         val dock = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(slot(btnMic)); addView(slot(btnCam)); addView(slot(btnChat))
+            addView(slot(btnMic)); addView(slot(btnCam)); addView(slot(btnShare)); addView(slot(btnChat))
             addView(divider, LinearLayout.LayoutParams(dp(2), dp(28)).apply { setMargins(dp(2), 0, dp(2), 0) })
             addView(slot(btnPause)); addView(slot(btnPlay))
         }
@@ -307,6 +379,7 @@ class OverlayController(
             addView(chatLog, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
             addView(chatRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
             addView(volumeRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+            addView(screenVolRow, LinearLayout.LayoutParams(MATCH, WRAP))
             addView(dock, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
         }
 
@@ -320,7 +393,7 @@ class OverlayController(
         }
 
         // Ventana redimensionable: arrastra el tirador de la esquina inferior izquierda
-        val grip = ui.iconView(Ic.GRIP, 18, p.textSoft).apply {
+        grip.apply {
             contentDescription = "Cambiar tamaño"
             setPadding(dp(5), dp(5), dp(5), dp(5))
         }
@@ -370,6 +443,82 @@ class OverlayController(
                 return true
             }
         })
+
+        applyBubbleSize(settings.bubble)
+        render()
+    }
+
+    private fun styleBar(b: SeekBar) {
+        b.progressTintList = ColorStateList.valueOf(p.accent)
+        b.thumbTintList = ColorStateList.valueOf(p.accent)
+        b.progressBackgroundTintList = ColorStateList.valueOf(p.softLine)
+    }
+
+    private fun applyVolume(v: Int) { peer.setPlaybackGain(v / 100.0 * MAX_GAIN) }
+
+    // ---------------- Pintado del estado ----------------
+
+    private val compact: Boolean get() = st.sharing || st.remoteSharing
+
+    private fun render() {
+        // Recuadro de arriba (pareja): pantalla > cámara > gatito
+        val scr = st.remoteSharing
+        val cam = st.remoteCamOn && !scr
+        screenVideo.visibility = if (scr) View.VISIBLE else View.GONE
+        video.visibility = if (cam) View.VISIBLE else View.GONE
+        placeholder.visibility = if (scr || cam) View.GONE else View.VISIBLE
+        partnerMic.visibility = if (st.remoteMicOn) View.GONE else View.VISIBLE
+        screenVolRow.visibility = if (scr) View.VISIBLE else View.GONE
+        syncSinks()
+
+        // Recuadro de abajo (tú): tu pantalla > tu cámara > gatito
+        val selfCam = st.camOn && !st.sharing
+        selfScreen.visibility = if (st.sharing) View.VISIBLE else View.GONE
+        selfVideo.visibility = if (selfCam) View.VISIBLE else View.GONE
+        selfPlaceholder.visibility = if (st.sharing || selfCam) View.GONE else View.VISIBLE
+        selfMic.visibility = if (st.micOn) View.GONE else View.VISIBLE
+        if (selfCam != selfCamPreview) { selfCamPreview = selfCam; peer.setLocalPreview(if (selfCam) selfVideo else null) }
+        if (st.sharing != selfScrPreview) { selfScrPreview = st.sharing; peer.setLocalScreenPreview(if (st.sharing) selfScreen else null) }
+
+        // Botones
+        btnMic.slash.visibility = if (st.micOn) View.GONE else View.VISIBLE
+        btnMic.root.contentDescription = if (st.micOn) "Micrófono activado" else "Micrófono silenciado"
+        setOff(btnMic, !st.micOn)
+        if (camIconOn != st.camOn) {
+            camIconOn = st.camOn
+            btnCam.image.setImageDrawable(ui.icon(if (st.camOn) Ic.CAMERA else Ic.BLOCK))
+        }
+        btnCam.root.contentDescription = if (st.camOn) "Cámara encendida" else "Cámara apagada"
+        setOff(btnCam, !st.camOn)
+        btnShare.root.contentDescription = if (st.sharing) "Dejar de compartir pantalla" else "Compartir pantalla"
+        setOff(btnShare, st.sharing)
+        bubbleFace.setColor(bubbleBase())
+
+        // Modo compacto mientras alguien transmite: ventana pequeña para no estorbar el contenido
+        volumeRow.visibility = if (compact) View.GONE else View.VISIBLE
+        grip.visibility = if (compact) View.GONE else View.VISIBLE
+        scaleBox.scale = effectiveScale()
+        if (shown) root.post { fit() }
+    }
+
+    private fun effectiveScale(): Float = if (compact) minOf(winScale, COMPACT_SCALE) else winScale
+
+    private fun bubbleBase(): Int = if (st.sharing) p.dangerSoft else p.card
+
+    /** Solo se dibuja el video de la pareja mientras su cámara/pantalla está en uso (ahorra CPU y batería). */
+    private fun syncSinks() {
+        val wantCam = st.remoteCamOn && !st.remoteSharing
+        val ct = camTrack
+        if (ct != null) {
+            if (wantCam && !camSink) { ct.addSink(video); camSink = true }
+            else if (!wantCam && camSink) { ct.removeSink(video); camSink = false }
+        }
+        val wantScr = st.remoteSharing
+        val stk = scrTrack
+        if (stk != null) {
+            if (wantScr && !scrSink) { stk.addSink(screenVideo); scrSink = true }
+            else if (!wantScr && scrSink) { stk.removeSink(screenVideo); scrSink = false }
+        }
     }
 
     // ---------------- Ventana ----------------
@@ -393,17 +542,29 @@ class OverlayController(
             try { wm.removeView(root) } catch (e: Exception) { }
             shown = false
         }
-        if (sinkAttached) track?.removeSink(video)
-        sinkAttached = false
-        track = null
+        if (camSink) camTrack?.removeSink(video)
+        if (scrSink) scrTrack?.removeSink(screenVideo)
+        camSink = false; scrSink = false
+        camTrack = null; scrTrack = null
         peer.setLocalPreview(null)
-        video.release()
-        selfVideo.release()
+        peer.setLocalScreenPreview(null)
+        video.release(); screenVideo.release(); selfVideo.release(); selfScreen.release()
     }
 
-    private fun applyVolume(v: Int) { peer.setPlaybackGain(v / 100.0 * MAX_GAIN) }
+    /** Cambia el tamaño del círculo del gatito (también en vivo, desde los ajustes). */
+    fun applySettings(s: UserSettings) {
+        applyBubbleSize(s.bubble)
+    }
 
-    private fun panelHeightPx(): Int = if (host.height > 0) host.height else dp(540)
+    private fun applyBubbleSize(bs: BubbleSize) {
+        bubbleDp = bs.dp
+        bubble.layoutParams = LinearLayout.LayoutParams(dp(bs.dp), dp(bs.dp)).apply { gravity = Gravity.END }
+        val logo = dp(bs.dp * 3 / 5)
+        bubbleLogo.layoutParams = FrameLayout.LayoutParams(logo, logo, Gravity.CENTER)
+        if (shown) root.post { fit() }
+    }
+
+    private fun panelHeightPx(): Int = if (host.height > 0) host.height else dp(560)
 
     /** Escala máxima para que el panel (y la burbuja) quepan siempre en la pantalla actual. */
     private fun maxScale(): Float {
@@ -413,8 +574,8 @@ class OverlayController(
     }
 
     private fun clampPosition() {
-        val w = if (root.width > 0) root.width else dp(64)
-        val hh = if (root.height > 0) root.height else dp(64)
+        val w = if (root.width > 0) root.width else dp(bubbleDp)
+        val hh = if (root.height > 0) root.height else dp(bubbleDp)
         lp.x = lp.x.coerceIn(0, (screen.width - w).coerceAtLeast(0))
         lp.y = lp.y.coerceIn(0, (screen.height - hh - dp(24)).coerceAtLeast(0))
     }
@@ -422,7 +583,7 @@ class OverlayController(
     private fun fit() {
         if (!shown) return
         winScale = winScale.coerceIn(MIN_SCALE, maxScale())
-        scaleBox.scale = winScale
+        scaleBox.scale = effectiveScale()
         clampPosition()
         try { wm.updateViewLayout(root, lp) } catch (e: Exception) { }
     }
@@ -515,58 +676,67 @@ class OverlayController(
         }
     }
 
-    // ---------------- Corazón, cámara y estado ----------------
+    // ---------------- Corazón, cámara, micrófono y pantalla ----------------
 
     private fun sendHeart() {
         peer.send(Protocol.HEART, "1")
+        fx.play(Sound.HEART)
         flash("Corazón enviado", p.softBg, p.text, 1500)
     }
 
     fun onHeart() {
         if (scaleBox.visibility != View.VISIBLE) badge.visibility = View.VISIBLE
+        fx.play(Sound.HEART)
         flash("Tu pareja te envió un corazón", p.softBg, p.text, 2500)
         haptics.pulse(120)
     }
 
     private fun toggleCamera() {
-        if (!camOn && ctx.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+        if (!st.camOn && ctx.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             flash("Activa el permiso de cámara en Ajustes", p.dangerSoft, p.danger, 3000)
             return
         }
-        camOn = peer.setCamera(!camOn)
-        setSelfPreview(camOn)
-        peer.send(Protocol.CAM, if (camOn) "1" else "0")
-        btnCam.image.setImageDrawable(ui.icon(if (camOn) Ic.CAMERA else Ic.BLOCK))
-        btnCam.root.contentDescription = if (camOn) "Cámara encendida" else "Cámara apagada"
-        setOff(btnCam, !camOn)
+        val on = peer.setCamera(!st.camOn)
+        peer.send(Protocol.CAM, if (on) "1" else "0")
+        update { it.copy(camOn = on) }
     }
 
-    /** Tu cámara solo se dibuja mientras está encendida. */
-    private fun setSelfPreview(on: Boolean) {
-        selfVideo.visibility = if (on) View.VISIBLE else View.GONE
-        selfPlaceholder.visibility = if (on) View.GONE else View.VISIBLE
-        peer.setLocalPreview(if (on) selfVideo else null)
+    fun onRemoteCam(on: Boolean) = update { it.copy(remoteCamOn = on) }
+
+    fun onRemoteMic(on: Boolean) = update { it.copy(remoteMicOn = on) }
+
+    /** La pareja empezó o terminó de transmitir su pantalla. */
+    fun onRemoteShare(on: Boolean) {
+        update { it.copy(remoteSharing = on) }
+        if (on) {
+            peer.send(Protocol.SVOL, screenVolBar.progress.toString())
+            if (scaleBox.visibility != View.VISIBLE) togglePanel() // para poder verla
+        }
     }
 
-    fun onRemoteCam(on: Boolean) {
-        remoteCamOn = on
-        video.visibility = if (on) View.VISIBLE else View.GONE
-        placeholder.visibility = if (on) View.GONE else View.VISIBLE
-        syncSink()
-    }
+    /** Yo empecé o terminé de transmitir (lo decide el servicio, que es quien tiene el permiso de captura). */
+    fun setSharing(on: Boolean) = update { it.copy(sharing = on) }
 
     fun onRemoteVideo(t: VideoTrack) {
-        if (sinkAttached) track?.removeSink(video)
-        sinkAttached = false
-        track = t
-        syncSink()
+        if (camSink) camTrack?.removeSink(video)
+        camSink = false
+        camTrack = t
+        syncSinks()
     }
 
-    /** Solo decodifica/dibuja el video de la pareja mientras su cámara está encendida (ahorra CPU y batería). */
-    private fun syncSink() {
-        val t = track ?: return
-        if (remoteCamOn && !sinkAttached) { t.addSink(video); sinkAttached = true }
-        else if (!remoteCamOn && sinkAttached) { t.removeSink(video); sinkAttached = false }
+    fun onRemoteScreen(t: VideoTrack) {
+        if (scrSink) scrTrack?.removeSink(screenVideo)
+        scrSink = false
+        scrTrack = t
+        syncSinks()
+    }
+
+    /** Al abrirse el canal, cada uno le cuenta al otro cómo está (micrófono, cámara, pantalla). */
+    fun resendState() {
+        peer.send(Protocol.MIC, if (st.micOn) "1" else "0")
+        peer.send(Protocol.CAM, if (st.camOn) "1" else "0")
+        peer.send(Protocol.SHARE, if (st.sharing) "1" else "0")
+        if (st.remoteSharing) peer.send(Protocol.SVOL, screenVolBar.progress.toString())
     }
 
     fun setLink(ok: Boolean) {
@@ -583,18 +753,21 @@ class OverlayController(
         h.removeCallbacks(hideBanner); h.postDelayed(hideBanner, ms)
     }
 
+    private fun bigSp(): Float = bubbleDp * 22f / 64f
+
     private fun setBubble(num: String?, color: Int?) {
         bubbleNum.visibility = if (num == null) View.GONE else View.VISIBLE
         bubbleLogo.visibility = if (num == null) View.VISIBLE else View.GONE
         bubbleNum.text = num ?: ""
-        bubbleFace.setColor(color ?: p.card)
+        bubbleFace.setColor(color ?: bubbleBase())
     }
 
     override fun showCountdown(action: String, n: Int) {
         val pause = action == PlayAction.PAUSE
         flash((if (pause) "Pausa en " else "Play en ") + n, if (pause) p.dangerSoft else p.okSoft, if (pause) p.danger else p.ok, 1500)
-        bubbleNum.textSize = 22f
+        bubbleNum.textSize = bigSp()
         setBubble(n.toString(), if (pause) COLOR_PAUSE else COLOR_PLAY)
+        fx.play(Sound.TICK)
         haptics.pulse(40)
     }
 
@@ -602,8 +775,9 @@ class OverlayController(
         val pause = action == PlayAction.PAUSE
         flash(if (pause) "¡Pausa ya!" else "¡Play ya!", if (pause) p.dangerSoft else p.okSoft, if (pause) p.danger else p.ok, 2500)
         setBubble("¡YA!", if (pause) COLOR_PAUSE else COLOR_PLAY)
-        bubbleNum.textSize = 14f
+        bubbleNum.textSize = bigSp() * 0.65f
+        fx.play(if (pause) Sound.GO_PAUSE else Sound.GO_PLAY)
         haptics.pulse(300)
-        h.postDelayed({ bubbleNum.textSize = 22f; setBubble(null, null) }, 2500)
+        h.postDelayed({ bubbleNum.textSize = bigSp(); setBubble(null, null) }, 2500)
     }
 }

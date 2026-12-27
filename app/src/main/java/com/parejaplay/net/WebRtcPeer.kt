@@ -2,27 +2,35 @@ package com.parejaplay.net
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.Looper
 import com.parejaplay.domain.Handshake
 import com.parejaplay.domain.LinkState
 import com.parejaplay.domain.Protocol
+import com.parejaplay.domain.ShareQuality
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 
-/** Conexión directa entre las dos parejas: audio, video ligero y canal de datos (chat/sync). */
-class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
+/** Conexión directa entre las dos parejas: audio, cámara, pantalla y canal de datos (chat/sync). */
+class WebRtcPeer(private val ctx: Context) : CallSession, ScreenShare, Handshake {
     private val main = Handler(Looper.getMainLooper())
     private val egl = EglBase.create()
     override val eglContext: EglBase.Context get() = egl.eglBaseContext
 
+    private val mixer = ScreenAudioMixer()
     private val factory: PeerConnectionFactory
     private val audioTrack: AudioTrack
     private val videoSource: VideoSource
     private val videoTrack: VideoTrack
+    private val screenSource: VideoSource
+    private val screenTrack: VideoTrack
     private val camera: CameraSource
+    @Volatile private var audioHook = false
 
     private var pc: PeerConnection? = null
     private var dc: DataChannel? = null
@@ -31,13 +39,29 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
     @Volatile private var gatherTimeout: Runnable? = null
     @Volatile private var generation = 0
     @Volatile private var up = false
+    @Volatile private var micOn = true
     @Volatile private var remoteAudio: AudioTrack? = null
     @Volatile private var playbackGain = 3.0
+    @Volatile private var screenBitrate = 700_000
+    @Volatile private var audioBitrate = 32_000
     private var localSink: VideoSink? = null
+    private var localScreenSink: VideoSink? = null
     private val stateListeners = CopyOnWriteArrayList<(LinkState) -> Unit>()
 
+    // pantalla compartida
+    private var screenCapturer: ScreenCaptureSource? = null
+    private var screenHelper: SurfaceTextureHelper? = null
+    private var projectionRef: MediaProjection? = null
+    private var screenFps = 15
+    @Volatile private var shareOn = false
+
     override var onRemoteVideo: ((VideoTrack) -> Unit)? = null
+    override var onChannelOpen: (() -> Unit)? = null
+    override var onRemoteScreen: ((VideoTrack) -> Unit)? = null
+    override var onScreenShareStopped: (() -> Unit)? = null
     override val connected: Boolean get() = up
+    override val sharing: Boolean get() = shareOn
+    override val screenAudioSupported: Boolean get() = audioHook
 
     init {
         PeerConnectionFactory.initialize(
@@ -45,14 +69,15 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
         )
         // La voz de la pareja sale como "multimedia" (altavoz y botones de volumen normales),
         // no como llamada telefónica (auricular, volumen aparte y muy bajo).
-        val adm = JavaAudioDeviceModule.builder(ctx.applicationContext)
+        val admBuilder = JavaAudioDeviceModule.builder(ctx.applicationContext)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
-            .createAudioDeviceModule()
+        audioHook = installMixerHook(admBuilder)
+        val adm = admBuilder.createAudioDeviceModule()
         factory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
@@ -60,9 +85,50 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
             .createPeerConnectionFactory()
         audioTrack = factory.createAudioTrack("a0", factory.createAudioSource(MediaConstraints()))
         videoSource = factory.createVideoSource(false)
-        videoTrack = factory.createVideoTrack("v0", videoSource)
+        videoTrack = factory.createVideoTrack(CAMERA_ID, videoSource)
         videoTrack.setEnabled(false) // cámara apagada por defecto = menos datos
+        screenSource = factory.createVideoSource(true)
+        screenTrack = factory.createVideoTrack(SCREEN_ID, screenSource)
+        screenTrack.setEnabled(false)
         camera = CameraSource(ctx.applicationContext, egl, videoSource.capturerObserver)
+    }
+
+    /**
+     * Engancha el mezclador al audio del micrófono. Se hace por reflexión a propósito: si esta versión de WebRTC
+     * no trae ese gancho, la app compila igual y simplemente transmite la pantalla sin sonido.
+     */
+    private fun installMixerHook(builder: JavaAudioDeviceModule.Builder): Boolean {
+        return try {
+            val cbClass = Class.forName("org.webrtc.audio.JavaAudioDeviceModule\$AudioBufferCallback")
+            val handler = InvocationHandler { _, method, args ->
+                when (method.name) {
+                    "onBuffer" -> {
+                        val a = args ?: arrayOf<Any?>()
+                        var buf: ByteBuffer? = null
+                        val ints = ArrayList<Int>()
+                        var stamp = 0L
+                        for (x in a) {
+                            if (x is ByteBuffer) buf = x
+                            else if (x is Int) ints.add(x)
+                            else if (x is Long) stamp = x
+                        }
+                        // orden de los enteros: formato, canales, frecuencia, bytes leídos
+                        if (buf != null && ints.size >= 4) {
+                            try { mixer.mix(buf, ints[3], ints[2], ints[1]) } catch (e: Exception) { }
+                        }
+                        stamp
+                    }
+                    "hashCode" -> 0
+                    "equals" -> false
+                    else -> null
+                }
+            }
+            val proxy = Proxy.newProxyInstance(cbClass.classLoader, arrayOf(cbClass), handler)
+            builder.javaClass.getMethod("setAudioBufferCallback", cbClass).invoke(builder, proxy)
+            true
+        } catch (e: Throwable) {
+            false
+        }
     }
 
     // ---- Estado del enlace ----
@@ -74,7 +140,7 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
         main.post { stateListeners.forEach { it(s) } }
     }
 
-    // ---- Mensajes (chat, sincronía, cámara, corazón) ----
+    // ---- Mensajes (chat, sincronía, cámara, micrófono, corazón…) ----
 
     override fun setOnMessage(l: (String, String) -> Unit) { onMsg = l }
 
@@ -88,7 +154,9 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
     private fun attach(ch: DataChannel) {
         ch.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(p: Long) {}
-            override fun onStateChange() {}
+            override fun onStateChange() {
+                if (ch.state() == DataChannel.State.OPEN) main.post { onChannelOpen?.invoke() }
+            }
             override fun onMessage(b: DataChannel.Buffer?) {
                 b ?: return
                 val bytes = ByteArray(b.data.remaining())
@@ -101,7 +169,12 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
 
     // ---- Medios locales ----
 
-    override fun setMic(on: Boolean) { audioTrack.setEnabled(on) }
+    override fun setMic(on: Boolean) {
+        micOn = on
+        mixer.micMuted = !on
+        // Mientras se comparte el sonido de la pantalla la pista debe seguir viva; el silencio lo aplica el mezclador.
+        audioTrack.setEnabled(on || mixer.active)
+    }
 
     override fun setPlaybackGain(gain: Double) {
         playbackGain = gain.coerceIn(0.0, 10.0)
@@ -114,10 +187,78 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
         sink?.let { videoTrack.addSink(it) }
     }
 
+    override fun setLocalScreenPreview(sink: VideoSink?) {
+        localScreenSink?.let { screenTrack.removeSink(it) }
+        localScreenSink = sink
+        sink?.let { screenTrack.addSink(it) }
+    }
+
     override fun setCamera(on: Boolean): Boolean {
         val active = if (on) camera.start() else { camera.stop(); false }
         videoTrack.setEnabled(active)
         return active
+    }
+
+    // ---- Pantalla compartida ----
+
+    override fun startScreenShare(
+        projection: MediaProjection, width: Int, height: Int, dpi: Int, quality: ShareQuality, withAudio: Boolean
+    ): Boolean {
+        if (shareOn) return true
+        try {
+            val cap = ScreenCaptureSource(projection, dpi) {
+                main.post {
+                    if (shareOn) {
+                        stopScreenShare()
+                        onScreenShareStopped?.invoke()
+                    }
+                }
+            }
+            val h = SurfaceTextureHelper.create("screen", egl.eglBaseContext)
+            screenHelper = h
+            screenCapturer = cap
+            projectionRef = projection
+            cap.initialize(h, ctx.applicationContext, screenSource.capturerObserver)
+            screenFps = quality.fps
+            cap.startCapture(width, height, quality.fps)
+            screenTrack.setEnabled(true)
+            screenBitrate = quality.bitrate
+            if (withAudio && audioHook && mixer.start(projection)) {
+                mixer.micMuted = !micOn
+                audioTrack.setEnabled(true)
+                audioBitrate = 64_000
+            }
+            shareOn = true
+            main.post { applyBitrates() }
+            return true
+        } catch (e: Exception) {
+            stopScreenShare()
+            return false
+        }
+    }
+
+    override fun resizeScreenShare(width: Int, height: Int) {
+        screenCapturer?.changeCaptureFormat(width, height, screenFps)
+    }
+
+    override fun stopScreenShare() {
+        if (!shareOn && screenCapturer == null) return
+        shareOn = false
+        try { screenCapturer?.stopCapture() } catch (e: Exception) { }
+        screenCapturer = null
+        try { screenHelper?.dispose() } catch (e: Exception) { }
+        screenHelper = null
+        try { projectionRef?.stop() } catch (e: Exception) { }
+        projectionRef = null
+        mixer.stop()
+        audioBitrate = 32_000
+        audioTrack.setEnabled(micOn)
+        screenTrack.setEnabled(false)
+        main.post { applyBitrates() }
+    }
+
+    override fun setScreenAudioGain(gain: Float) {
+        mixer.gain = gain.coerceIn(0f, 3f)
     }
 
     // ---- Señalización (el intercambio de textos lo hace RoomCoordinator) ----
@@ -207,7 +348,7 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
                         up = true
-                        main.post { limitBitrate() }
+                        main.post { applyBitrates() }
                         notifyState(LinkState.CONNECTED)
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> notifyState(LinkState.LOST)
@@ -229,24 +370,33 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
             }
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {
-                val t = r?.track()
                 if (gen != generation) return
-                if (t is VideoTrack) main.post { onRemoteVideo?.invoke(t) }
+                val t = r?.track()
+                if (t is VideoTrack) {
+                    // Cada lado manda dos videos: la cámara y la pantalla; se distinguen por el nombre de la pista.
+                    if (t.id() == SCREEN_ID) main.post { onRemoteScreen?.invoke(t) }
+                    else main.post { onRemoteVideo?.invoke(t) }
+                }
                 if (t is AudioTrack) { remoteAudio = t; t.setVolume(playbackGain) }
             }
         })!!
         p.addTrack(audioTrack, listOf("s"))
         p.addTrack(videoTrack, listOf("s"))
+        p.addTrack(screenTrack, listOf("s"))
         return p
     }
 
-    /** Tope de datos: video 150 kbps, audio 32 kbps. */
-    private fun limitBitrate() {
+    /** Topes de datos: cámara 150 kbps, voz 32 kbps (64 si se comparte sonido) y pantalla según la calidad elegida. */
+    private fun applyBitrates() {
         try {
             pc?.senders?.forEach { s ->
                 val t = s.track() ?: return@forEach
                 val params = s.parameters
-                val max = if (t.kind() == "video") 150_000 else 32_000
+                val max = when {
+                    t.kind() == "audio" -> audioBitrate
+                    t.id() == SCREEN_ID -> screenBitrate
+                    else -> 150_000
+                }
                 params.encodings.forEach { it.maxBitrateBps = max }
                 s.setParameters(params)
             }
@@ -256,8 +406,11 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
     override fun close() {
         cancelGather()
         generation++
+        stopScreenShare()
         camera.stop()
         videoTrack.setEnabled(false)
+        micOn = true
+        mixer.micMuted = false
         audioTrack.setEnabled(true)
         remoteAudio = null
         try { dc?.close(); dc?.dispose() } catch (e: Exception) { }
@@ -269,5 +422,7 @@ class WebRtcPeer(private val ctx: Context) : CallSession, Handshake {
 
     private companion object {
         const val GATHER_TIMEOUT_MS = 6000L
+        const val CAMERA_ID = "v0"
+        const val SCREEN_ID = "v1"
     }
 }

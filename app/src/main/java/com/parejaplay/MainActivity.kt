@@ -27,7 +27,12 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.parejaplay.data.SettingsStore
+import com.parejaplay.domain.BubbleSize
+import com.parejaplay.domain.FxVolume
 import com.parejaplay.domain.LinkState
+import com.parejaplay.domain.Level
+import com.parejaplay.domain.ShareQuality
 import com.parejaplay.ui.DoodleView
 import com.parejaplay.ui.Ic
 import com.parejaplay.ui.Theme
@@ -40,7 +45,7 @@ class MainActivity : Activity() {
         const val REQ_PERMS = 1
     }
 
-    private enum class S { HOME, HOST, GUEST, LIVE }
+    private enum class S { HOME, HOST, GUEST, LIVE, SETTINGS }
 
     private val app get() = application as App
     private val coord get() = app.coordinator
@@ -56,6 +61,9 @@ class MainActivity : Activity() {
     private lateinit var secHost: LinearLayout
     private lateinit var secGuest: LinearLayout
     private lateinit var secLive: LinearLayout
+    private lateinit var secSettings: LinearLayout
+    private val store by lazy { SettingsStore(this) }
+    private var settingsBack = S.HOME
     private lateinit var codeCells: List<TextView>
     private lateinit var waitingCat: View
     private lateinit var etCode: EditText
@@ -148,9 +156,9 @@ class MainActivity : Activity() {
         }
         card.addView(tvStatus, LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = ui.dp(6) })
 
-        secHome = section(); secHost = section(); secGuest = section(); secLive = section()
-        buildHome(p); buildHost(p); buildGuest(p); buildLive(p)
-        listOf(secHome, secHost, secGuest, secLive).forEach { card.addView(it) }
+        secHome = section(); secHost = section(); secGuest = section(); secLive = section(); secSettings = section()
+        buildHome(p); buildHost(p); buildGuest(p); buildLive(p); buildSettings(p)
+        listOf(secHome, secHost, secGuest, secLive, secSettings).forEach { card.addView(it) }
 
         val scroll = ScrollView(this).apply { isFillViewport = true; isVerticalScrollBarEnabled = false; addView(col) }
         content.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
@@ -192,6 +200,7 @@ class MainActivity : Activity() {
             if (!ready()) return@button
             startSession(); etCode.setText(""); render(S.GUEST); etCode.requestFocus()
         })
+        secHome.addView(ui.button("Ajustes", Ic.WINDOW, false) { openSettings(S.HOME) })
         secHome.addView(ui.tv("Uno crea la sala y el otro se une con el código de 6 letras.", 13f, p.textSoft, 400)
             .apply { setPadding(ui.dp(4), ui.dp(16), ui.dp(4), 0) })
     }
@@ -259,14 +268,69 @@ class MainActivity : Activity() {
             .apply { setPadding(ui.dp(4), ui.dp(8), ui.dp(4), ui.dp(14)) })
 
         val legend = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        listOf(Ic.MIC to "Mic", Ic.CAMERA to "Cámara", Ic.CHAT to "Chat", Ic.PAUSE to "Pausa").forEach { (ic, name) ->
+        listOf(Ic.MIC to "Mic", Ic.CAMERA to "Cámara", Ic.SHARE to "Pantalla", Ic.CHAT to "Chat", Ic.PAUSE to "Pausa").forEach { (ic, name) ->
             val item = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
             item.addView(ui.iconView(ic, 34), LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)))
             item.addView(ui.tv(name, 11f, p.textSoft, 600).apply { setPadding(0, ui.dp(4), 0, 0) })
             legend.addView(item, LinearLayout.LayoutParams(0, WRAP, 1f))
         }
         secLive.addView(legend, LinearLayout.LayoutParams(MATCH, WRAP))
-        secLive.addView(ui.button("Terminar sesión", Ic.CLOSE, false) { reset() })
+        secLive.addView(ui.button("Ajustes", Ic.WINDOW, false) { openSettings(S.LIVE) })
+        secLive.addView(ui.button("Terminar sesión", Ic.CLOSE, false) { endSession() })
+    }
+
+    private fun openSettings(back: S) {
+        settingsBack = back
+        render(S.SETTINGS)
+    }
+
+    /** Ajustes: se guardan al tocar y se aplican en vivo (el tamaño de la burbuja cambia al instante durante la llamada). */
+    private fun buildSettings(p: com.parejaplay.ui.Palette) {
+        secSettings.addView(ui.iconView(Ic.WINDOW, 56), LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)).apply { bottomMargin = ui.dp(4) })
+        secSettings.addView(ui.tv("Ajustes", 22f, p.text, 800))
+
+        fun row(title: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+            secSettings.addView(
+                ui.tv(title, 14f, p.textSoft, 600, center = false).apply { setPadding(ui.dp(4), ui.dp(16), 0, ui.dp(2)) },
+                LinearLayout.LayoutParams(MATCH, WRAP)
+            )
+            secSettings.addView(ui.segmented(options, selected, onSelect), LinearLayout.LayoutParams(MATCH, WRAP))
+        }
+        val s = store.load()
+        row("Tamaño del círculo del gatito", BubbleSize.values().map { it.label }, s.bubble.ordinal) {
+            store.save(store.load().copy(bubble = BubbleSize.values()[it]))
+        }
+        row("Calidad al compartir pantalla", ShareQuality.values().map { it.label }, s.quality.ordinal) {
+            store.save(store.load().copy(quality = ShareQuality.values()[it]))
+        }
+        row("Compartir también el sonido de tu pantalla", listOf("Sí", "No"), if (s.shareAudio) 0 else 1) {
+            store.save(store.load().copy(shareAudio = it == 0))
+        }
+        row("Volumen de los sonidos de la app", FxVolume.values().map { it.label }, s.fx.ordinal) {
+            store.save(store.load().copy(fx = FxVolume.values()[it]))
+        }
+        row("Volumen de la voz al empezar", Level.values().map { it.label }, s.voiceLevel.ordinal) {
+            store.save(store.load().copy(voiceLevel = Level.values()[it]))
+        }
+        row("Volumen de la pantalla de tu pareja al empezar", Level.values().map { it.label }, s.screenLevel.ordinal) {
+            store.save(store.load().copy(screenLevel = Level.values()[it]))
+        }
+        secSettings.addView(
+            ui.tv("La calidad y los volúmenes iniciales se usan en la próxima llamada o transmisión.", 12f, p.textSoft, 400)
+                .apply { setPadding(ui.dp(4), ui.dp(14), ui.dp(4), 0) }
+        )
+        secSettings.addView(ui.button("Listo", Ic.HEART, true) { render(settingsBack) })
+    }
+
+    /** Termina la sesión avisándole a tu pareja (suena la despedida en los dos celulares). */
+    private fun endSession() {
+        app.coordinatorIfCreated?.cancel()
+        if (app.peerIfCreated?.connected == true) {
+            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_HANGUP))
+        } else {
+            stopService(Intent(this, CallService::class.java))
+        }
+        render(S.HOME); setStatus("")
     }
 
     override fun onConfigurationChanged(c: Configuration) {
@@ -306,6 +370,7 @@ class MainActivity : Activity() {
         secHost.visibility = if (s == S.HOST) View.VISIBLE else View.GONE
         secGuest.visibility = if (s == S.GUEST) View.VISIBLE else View.GONE
         secLive.visibility = if (s == S.LIVE) View.VISIBLE else View.GONE
+        secSettings.visibility = if (s == S.SETTINGS) View.VISIBLE else View.GONE
         pulse?.cancel()
         if (s == S.HOST) {
             pulse = ObjectAnimator.ofFloat(waitingCat, View.ALPHA, 1f, 0.45f).apply {

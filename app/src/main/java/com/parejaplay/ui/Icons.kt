@@ -21,6 +21,7 @@ enum class Ic(val ink: Int, val fill: Int?) {
     LOGO(R.drawable.ic_logo_ink, R.drawable.ic_logo_fill),
     SUN(R.drawable.ic_sun_ink, R.drawable.ic_sun_fill),
     MOON(R.drawable.ic_moon_ink, R.drawable.ic_moon_fill),
+    SHARE(R.drawable.ic_share_ink, R.drawable.ic_share_fill),
     SLASH(R.drawable.ic_slash_ink, null),
     GRIP(R.drawable.ic_grip_ink, null)
 }

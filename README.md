@@ -37,3 +37,11 @@ Usen audífonos para evitar eco.
 
 ## v4.2
 - **Panel recortado de la burbuja**: la ventana flotante tomaba el ancho del círculo (el `LinearLayout` vertical da `MATCH_PARENT` de ancho por defecto a sus hijos) y cortaba el panel por la izquierda. Ahora el panel tiene medidas explícitas.
+
+## v5.0 — pantalla compartida, sonidos y ajustes
+- **Compartir pantalla** (botón del medio de la burbuja): transmite la pantalla en vivo con el sonido del celular. Los dos pueden transmitir a la vez: la pantalla de tu pareja arriba y la tuya abajo. Mientras alguien transmite, el panel se encoge solo.
+- **Volumen independiente**: el receptor tiene dos barras, "Voz" y "Pantalla". La de pantalla se la pide al que transmite, que mezcla su sonido a ese nivel.
+- **Micrófono silenciado**: ícono arriba a la derecha de cada recuadro, sincronizado entre los dos.
+- **Sonidos** (SoundPool, respetan el modo silencio): entrar, salir, cuenta regresiva, play/pausa y corazón. Al colgar se avisa a la pareja (suena en los dos).
+- **Ajustes** (antes y durante la llamada): tamaño de la burbuja (en vivo), calidad y sonido de la pantalla compartida, volumen de los sonidos y volúmenes iniciales.
+- El sonido de la pantalla se engancha por reflexión: si la versión de WebRTC no lo permite, se transmite sin sonido y la app avisa.

@@ -107,6 +107,30 @@ class Ui(val ctx: Context, val p: Palette) {
         return row
     }
 
+    /** Fila de opciones tipo "píldora" (una sola elegida). Cada opción mide 48 dp de alto. */
+    fun segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit): View {
+        val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val cells = ArrayList<TextView>()
+        fun paint(sel: Int) {
+            for (i in cells.indices) {
+                val on = i == sel
+                cells[i].background = raised(if (on) p.accent else p.softBg, if (on) p.accentLine else p.softLine, 14f, null, 2f)
+                cells[i].setTextColor(if (on) p.onAccent else p.text)
+            }
+        }
+        for (i in options.indices) {
+            val c = tv(options[i], 13f, p.text, 700)
+            c.isClickable = true
+            c.isFocusable = true
+            c.contentDescription = options[i]
+            c.setOnClickListener { paint(i); onSelect(i) }
+            cells.add(c)
+            row.addView(c, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(3), dp(2), dp(3), dp(2)) })
+        }
+        paint(selected)
+        return row
+    }
+
     /** Botón cuadrado con icono (barra de la burbuja). Devuelve contenedor + capas para cambiar de estado. */
     class IconBtn(val root: FrameLayout, val face: GradientDrawable, val image: ImageView, val slash: ImageView)
 

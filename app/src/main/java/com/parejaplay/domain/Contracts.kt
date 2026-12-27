@@ -15,6 +15,10 @@ object Protocol {
     const val SYNC = "SYNC"
     const val CAM = "CAM"
     const val HEART = "HEART"
+    const val MIC = "MIC"       // 1 = micrófono activo, 0 = silenciado
+    const val SHARE = "SHARE"   // 1 = está transmitiendo su pantalla
+    const val SVOL = "SVOL"     // volumen (0-100) con el que el receptor quiere oír la pantalla
+    const val BYE = "BYE"       // colgó
     private const val SEP = '|'
     const val MAX_PAYLOAD = 2000
 

@@ -9,8 +9,8 @@ android {
         applicationId = "com.parejaplay"
         minSdk = 31
         targetSdk = 35
-        versionCode = 42
-        versionName = "4.2"
+        versionCode = 50
+        versionName = "5.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     buildTypes {

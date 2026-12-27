@@ -13,5 +13,9 @@ interface CallSession : SyncChannel, CallControls, LinkStateSource {
     var onRemoteVideo: ((VideoTrack) -> Unit)?
     /** Muestra tu propia cámara en pantalla (null la quita). */
     fun setLocalPreview(sink: VideoSink?)
+    /** Muestra tu propia pantalla transmitida (null la quita). */
+    fun setLocalScreenPreview(sink: VideoSink?)
+    /** Se abrió el canal de mensajes: es el momento de reenviar el estado (micrófono, cámara, pantalla). */
+    var onChannelOpen: (() -> Unit)?
     fun close()
 }
