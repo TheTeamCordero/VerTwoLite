@@ -22,9 +22,11 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Toast
+import com.parejaplay.R
 import com.parejaplay.audio.Sound
 import com.parejaplay.audio.SoundEffectManager
 import com.parejaplay.domain.BubbleSize
@@ -111,6 +113,10 @@ class OverlayController(
     private val bubbleBg = ui.raised(p.card, p.line, 0f, p.accentShadow, 2.5f, 4, oval = true)
     private val bubbleFace = bubbleBg.getDrawable(1) as GradientDrawable
     private val bubbleLogo = ui.iconView(Ic.CAT, 38)
+    // Ojos de corazón: dos corazones puestos justo sobre los ojos del gatito (en el dibujo de 96x96 están en x=35 y x=61, y=50)
+    private val eyeLeft = ImageView(ctx).apply { setImageResource(R.drawable.ic_heart_eye) }
+    private val eyeRight = ImageView(ctx).apply { setImageResource(R.drawable.ic_heart_eye) }
+    private val eyes = FrameLayout(ctx).apply { visibility = View.GONE; addView(eyeLeft); addView(eyeRight) }
     private val bubbleNum = ui.tv("", 22f, 0xFFFFFFFF.toInt(), 800).apply { visibility = View.GONE }
     private val badge = View(ctx).apply {
         background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(p.accent); setStroke(dp(2), p.card) }
@@ -121,6 +127,7 @@ class OverlayController(
         contentDescription = "Abrir o cerrar Cine en Pareja"
         setPadding(0, 0, dp(4), dp(4))
         addView(bubbleLogo, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
+        addView(eyes, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
         addView(bubbleNum, FrameLayout.LayoutParams(MATCH, MATCH))
         addView(badge, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.TOP or Gravity.END).apply { topMargin = dp(2); rightMargin = dp(6) })
     }
@@ -131,6 +138,8 @@ class OverlayController(
     private val host = FrameLayout(ctx)
     private val prefs = ctx.getSharedPreferences("pp_overlay", Context.MODE_PRIVATE)
     private var winScale = prefs.getFloat("scale", 1f).coerceIn(MIN_SCALE, MAX_SCALE)
+    private var anchorRight = prefs.getBoolean("anchorRight", true)   // la burbuja pega al borde derecho o al izquierdo
+    private var yFrac = prefs.getFloat("yFrac", 0.15f).coerceIn(0f, 0.95f) // altura como parte de la pantalla
     private val banner = ui.tv("", 14f, p.text, 800)
     private val statusDotBg = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(p.ok) }
     private val statusDot = View(ctx).apply { background = statusDotBg }
@@ -165,6 +174,7 @@ class OverlayController(
     private val prune: Runnable = Runnable { pruneTick() }
     private val hideBanner: Runnable = Runnable { banner.visibility = View.GONE }
     private val hidePeek: Runnable = Runnable { peek.visibility = View.GONE }
+    private val hideLove: Runnable = Runnable { eyes.visibility = View.GONE }
 
     private var camTrack: VideoTrack? = null
     private var camSink = false
@@ -188,7 +198,6 @@ class OverlayController(
         PixelFormat.TRANSLUCENT
     ).apply {
         gravity = Gravity.TOP or Gravity.END
-        x = dp(8); y = dp(120)
         softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
     }
 
@@ -286,11 +295,12 @@ class OverlayController(
             contentDescription = "Volumen de la pantalla de tu pareja"
             styleBar(this)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) {}
+                override fun onProgressChanged(sb: SeekBar?, v: Int, fromUser: Boolean) { applyScreenVolume(v) }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) { peer.send(Protocol.SVOL, progress.toString()) }
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
+        applyScreenVolume(screenVolBar.progress)
         screenVolRow.apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
             addView(ui.tv("Pantalla", 12f, p.textSoft, 600, center = false), LinearLayout.LayoutParams(dp(58), WRAP))
@@ -384,12 +394,12 @@ class OverlayController(
         }
 
         root.apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.END
+            orientation = LinearLayout.VERTICAL
             addView(bubble)
-            addView(peek, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END; topMargin = dp(6) })
+            addView(peek, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(6) })
             // Con medidas explícitas: el valor por defecto de un LinearLayout vertical es MATCH_PARENT de ancho,
             // y con la ventana en WRAP_CONTENT eso encogía todo al ancho de la burbuja y recortaba el panel.
-            addView(scaleBox, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END })
+            addView(scaleBox, LinearLayout.LayoutParams(WRAP, WRAP))
         }
 
         // Ventana redimensionable: arrastra el tirador de la esquina inferior izquierda
@@ -433,12 +443,14 @@ class OverlayController(
                         val dx = e.rawX - sx; val dy = e.rawY - sy
                         if (abs(dx) > 12 || abs(dy) > 12) moved = true
                         if (moved && shown) {
-                            lp.x = (ox - dx).toInt(); lp.y = (oy + dy).toInt()
+                            lp.x = (if (anchorRight) ox - dx else ox + dx).toInt()
+                            lp.y = (oy + dy).toInt()
                             clampPosition()
                             wm.updateViewLayout(root, lp)
                         }
                     }
-                    MotionEvent.ACTION_UP -> if (!moved) v.performClick()
+                    MotionEvent.ACTION_UP -> if (!moved) v.performClick() else dropBubble()
+                    MotionEvent.ACTION_CANCEL -> if (moved) dropBubble()
                 }
                 return true
             }
@@ -455,6 +467,9 @@ class OverlayController(
     }
 
     private fun applyVolume(v: Int) { peer.setPlaybackGain(v / 100.0 * MAX_GAIN) }
+
+    /** Volumen del sonido de la pantalla de la pareja, solo en este celular (0 a 2,5 veces). */
+    private fun applyScreenVolume(v: Int) { peer.setScreenPlaybackGain(v / 100f * 2.5f) }
 
     // ---------------- Pintado del estado ----------------
 
@@ -526,6 +541,7 @@ class OverlayController(
     fun show() {
         if (shown) return
         try {
+            placeWindow()
             wm.addView(root, lp)
             shown = true
             ctx.registerComponentCallbacks(cfgCallbacks)
@@ -558,10 +574,28 @@ class OverlayController(
 
     private fun applyBubbleSize(bs: BubbleSize) {
         bubbleDp = bs.dp
-        bubble.layoutParams = LinearLayout.LayoutParams(dp(bs.dp), dp(bs.dp)).apply { gravity = Gravity.END }
+        bubble.layoutParams = LinearLayout.LayoutParams(dp(bs.dp), dp(bs.dp))
         val logo = dp(bs.dp * 3 / 5)
         bubbleLogo.layoutParams = FrameLayout.LayoutParams(logo, logo, Gravity.CENTER)
+        eyes.layoutParams = FrameLayout.LayoutParams(logo, logo, Gravity.CENTER)
+        val hs = maxOf((logo * 0.21f).toInt(), dp(8))
+        placeEye(eyeLeft, logo, 35f, hs)
+        placeEye(eyeRight, logo, 61f, hs)
         if (shown) root.post { fit() }
+    }
+
+    private fun placeEye(v: ImageView, logo: Int, cx: Float, size: Int) {
+        v.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.START).apply {
+            leftMargin = (cx / 96f * logo - size / 2f).toInt()
+            topMargin = (50.2f / 96f * logo - size / 2f).toInt()
+        }
+    }
+
+    /** El gatito pone ojos de corazón unos segundos. */
+    private fun showLove() {
+        eyes.visibility = View.VISIBLE
+        h.removeCallbacks(hideLove)
+        h.postDelayed(hideLove, 2500)
     }
 
     private fun panelHeightPx(): Int = if (host.height > 0) host.height else dp(560)
@@ -584,7 +618,28 @@ class OverlayController(
         if (!shown) return
         winScale = winScale.coerceIn(MIN_SCALE, maxScale())
         scaleBox.scale = effectiveScale()
+        placeWindow()
+        try { wm.updateViewLayout(root, lp) } catch (e: Exception) { }
+    }
+
+    /** Coloca la ventana según el lado y la altura recordados (así sigue en su sitio al girar el celular). */
+    private fun placeWindow() {
+        val side = if (anchorRight) Gravity.END else Gravity.START
+        lp.gravity = Gravity.TOP or side
+        root.gravity = side
+        lp.x = dp(6)
+        lp.y = (yFrac * screen.height).toInt()
         clampPosition()
+    }
+
+    /** Al soltar la burbuja se pega al borde más cercano (izquierdo o derecho) y recuerda la altura. */
+    private fun dropBubble() {
+        val loc = IntArray(2)
+        bubble.getLocationOnScreen(loc)
+        anchorRight = loc[0] + bubble.width / 2 > screen.width / 2
+        yFrac = (lp.y.toFloat() / screen.height).coerceIn(0f, 0.95f)
+        prefs.edit().putBoolean("anchorRight", anchorRight).putFloat("yFrac", yFrac).apply()
+        placeWindow()
         try { wm.updateViewLayout(root, lp) } catch (e: Exception) { }
     }
 
@@ -665,7 +720,9 @@ class OverlayController(
         chatLog.visibility = View.VISIBLE
     }
 
-    fun onChat(text: String) {
+    fun onChat(raw: String) {
+        val text = raw.filter { !it.isISOControl() }.take(CHAT_MAX_CHARS)
+        if (text.isBlank()) return
         addMsg(false, text)
         if (scaleBox.visibility != View.VISIBLE) {
             // Con el panel oculto el mensaje se ve junto a la burbuja unos segundos
@@ -681,12 +738,14 @@ class OverlayController(
     private fun sendHeart() {
         peer.send(Protocol.HEART, "1")
         fx.play(Sound.HEART)
+        showLove()
         flash("Corazón enviado", p.softBg, p.text, 1500)
     }
 
     fun onHeart() {
         if (scaleBox.visibility != View.VISIBLE) badge.visibility = View.VISIBLE
         fx.play(Sound.HEART)
+        showLove()
         flash("Tu pareja te envió un corazón", p.softBg, p.text, 2500)
         haptics.pulse(120)
     }
@@ -708,10 +767,7 @@ class OverlayController(
     /** La pareja empezó o terminó de transmitir su pantalla. */
     fun onRemoteShare(on: Boolean) {
         update { it.copy(remoteSharing = on) }
-        if (on) {
-            peer.send(Protocol.SVOL, screenVolBar.progress.toString())
-            if (scaleBox.visibility != View.VISIBLE) togglePanel() // para poder verla
-        }
+        if (on && scaleBox.visibility != View.VISIBLE) togglePanel() // para poder verla
     }
 
     /** Yo empecé o terminé de transmitir (lo decide el servicio, que es quien tiene el permiso de captura). */
@@ -736,7 +792,6 @@ class OverlayController(
         peer.send(Protocol.MIC, if (st.micOn) "1" else "0")
         peer.send(Protocol.CAM, if (st.camOn) "1" else "0")
         peer.send(Protocol.SHARE, if (st.sharing) "1" else "0")
-        if (st.remoteSharing) peer.send(Protocol.SVOL, screenVolBar.progress.toString())
     }
 
     fun setLink(ok: Boolean) {
@@ -757,6 +812,7 @@ class OverlayController(
 
     private fun setBubble(num: String?, color: Int?) {
         bubbleNum.visibility = if (num == null) View.GONE else View.VISIBLE
+        if (num != null) eyes.visibility = View.GONE
         bubbleLogo.visibility = if (num == null) View.VISIBLE else View.GONE
         bubbleNum.text = num ?: ""
         bubbleFace.setColor(color ?: bubbleBase())

@@ -17,5 +17,7 @@ interface CallSession : SyncChannel, CallControls, LinkStateSource {
     fun setLocalScreenPreview(sink: VideoSink?)
     /** Se abrió el canal de mensajes: es el momento de reenviar el estado (micrófono, cámara, pantalla). */
     var onChannelOpen: (() -> Unit)?
+    /** Volumen con el que suena la pantalla de la pareja en ESTE celular (1.0 = normal). */
+    fun setScreenPlaybackGain(gain: Float)
     fun close()
 }

@@ -22,10 +22,11 @@ enum class Level(val label: String, val voice: Int, val screen: Int) {
 }
 
 data class UserSettings(
-    val bubble: BubbleSize = BubbleSize.MEDIUM,
+    val bubble: BubbleSize = BubbleSize.SMALL,
     val quality: ShareQuality = ShareQuality.MEDIUM,
     val shareAudio: Boolean = true,
     val fx: FxVolume = FxVolume.MEDIUM,
     val voiceLevel: Level = Level.MEDIUM,
-    val screenLevel: Level = Level.MEDIUM
+    val screenLevel: Level = Level.MEDIUM,
+    val controlPlayer: Boolean = true
 )

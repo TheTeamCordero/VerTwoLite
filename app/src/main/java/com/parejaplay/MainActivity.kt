@@ -89,7 +89,7 @@ class MainActivity : Activity() {
         } catch (e: Throwable) {
             // Si algo falla al dibujar, lo mostramos en pantalla en vez de cerrar la app.
             val t = TextView(this).apply {
-                text = "Error al abrir:\n\n" + android.util.Log.getStackTraceString(e)
+                text = "No se pudo abrir la pantalla principal (" + e.javaClass.simpleName + "). Cierra la app y vuelve a abrirla."
                 textSize = 12f; setPadding(32, 96, 32, 32); setTextIsSelectable(true)
             }
             setContentView(ScrollView(this).apply { addView(t) })
@@ -264,7 +264,7 @@ class MainActivity : Activity() {
     private fun buildLive(p: com.parejaplay.ui.Palette) {
         secLive.addView(ui.logoView(130), LinearLayout.LayoutParams(ui.dp(130), ui.dp(130)))
         secLive.addView(ui.tv("¡Conectados!", 24f, p.text, 800).apply { setPadding(0, ui.dp(4), 0, 0) })
-        secLive.addView(ui.tv("Abre Claro video y usa la burbuja flotante para el chat, la cámara y la pausa sincronizada.", 14f, p.textSoft, 400)
+        secLive.addView(ui.tv("Abre el contenido que prefieras (video, serie, juego o redes) y compártelo desde la burbuja flotante: chat, cámara, pantalla y pausa sincronizada.", 14f, p.textSoft, 400)
             .apply { setPadding(ui.dp(4), ui.dp(8), ui.dp(4), ui.dp(14)) })
 
         val legend = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -308,6 +308,9 @@ class MainActivity : Activity() {
         }
         row("Volumen de los sonidos de la app", FxVolume.values().map { it.label }, s.fx.ordinal) {
             store.save(store.load().copy(fx = FxVolume.values()[it]))
+        }
+        row("Pausar y reanudar solo el video (YouTube, galería…)", listOf("Sí", "No"), if (s.controlPlayer) 0 else 1) {
+            store.save(store.load().copy(controlPlayer = it == 0))
         }
         row("Volumen de la voz al empezar", Level.values().map { it.label }, s.voiceLevel.ordinal) {
             store.save(store.load().copy(voiceLevel = Level.values()[it]))

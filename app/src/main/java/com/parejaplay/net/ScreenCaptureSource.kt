@@ -23,6 +23,8 @@ class ScreenCaptureSource(
     private var helper: SurfaceTextureHelper? = null
     private var observer: CapturerObserver? = null
     private var display: VirtualDisplay? = null
+    @Volatile private var surface: Surface? = null
+    @Volatile private var stopped = false
     private var width = 0
     private var height = 0
 
@@ -47,17 +49,22 @@ class ScreenCaptureSource(
     private fun createDisplay() {
         val hp = helper ?: return
         hp.setTextureSize(width, height)
+        val sf = Surface(hp.surfaceTexture)
+        surface = sf
         display = projection.createVirtualDisplay(
             "pp-screen", width, height, dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            Surface(hp.surfaceTexture), null, null
+            sf, null, null
         )
     }
 
     override fun stopCapture() {
+        stopped = true
         helper?.stopListening()
         display?.release()
         display = null
+        surface?.release()
+        surface = null
         try { projection.unregisterCallback(callback) } catch (e: Exception) { }
         observer?.onCapturerStopped()
     }
@@ -65,9 +72,22 @@ class ScreenCaptureSource(
     override fun changeCaptureFormat(w: Int, h: Int, fps: Int) {
         width = w
         height = h
-        if (display != null) {
-            display?.release()
-            createDisplay()
+        val hp = helper ?: return
+        val d = display ?: return
+        // Android 14+: una MediaProjection solo admite UN createVirtualDisplay. Se redimensiona el existente.
+        hp.handler.post {
+            if (stopped) return@post
+            try {
+                val old = surface
+                hp.setTextureSize(w, h)
+                d.resize(w, h, dpi)
+                val ns = Surface(hp.surfaceTexture)
+                d.surface = ns
+                surface = ns
+                old?.release()
+            } catch (e: Exception) {
+                onProjectionStopped()
+            }
         }
     }
 

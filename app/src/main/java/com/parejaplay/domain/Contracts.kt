@@ -7,6 +7,14 @@ enum class LinkState { CONNECTED, LOST, FAILED }
 object PlayAction {
     const val PAUSE = "PAUSE"
     const val PLAY = "PLAY"
+
+    /** Solo se aceptan estas dos órdenes; cualquier otra cosa que llegue de la red se ignora. */
+    fun isValid(action: String): Boolean = action == PAUSE || action == PLAY
+}
+
+/** Da la orden de pausa/play al reproductor del celular (YouTube, galería, etc.). */
+interface PlayerControl {
+    fun perform(action: String)
 }
 
 /** Protocolo de mensajes por el canal de datos: "TIPO|contenido". */
@@ -17,7 +25,6 @@ object Protocol {
     const val HEART = "HEART"
     const val MIC = "MIC"       // 1 = micrófono activo, 0 = silenciado
     const val SHARE = "SHARE"   // 1 = está transmitiendo su pantalla
-    const val SVOL = "SVOL"     // volumen (0-100) con el que el receptor quiere oír la pantalla
     const val BYE = "BYE"       // colgó
     private const val SEP = '|'
     const val MAX_PAYLOAD = 2000

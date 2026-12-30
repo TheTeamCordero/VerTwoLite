@@ -20,7 +20,8 @@ class SettingsStore(ctx: Context) {
             shareAudio = sp.getBoolean("shareAudio", d.shareAudio),
             fx = FxVolume.values().getOrElse(sp.getInt("fx", d.fx.ordinal)) { d.fx },
             voiceLevel = Level.values().getOrElse(sp.getInt("voice", d.voiceLevel.ordinal)) { d.voiceLevel },
-            screenLevel = Level.values().getOrElse(sp.getInt("screen", d.screenLevel.ordinal)) { d.screenLevel }
+            screenLevel = Level.values().getOrElse(sp.getInt("screen", d.screenLevel.ordinal)) { d.screenLevel },
+            controlPlayer = sp.getBoolean("controlPlayer", d.controlPlayer)
         )
     }
 
@@ -32,6 +33,7 @@ class SettingsStore(ctx: Context) {
             .putInt("fx", s.fx.ordinal)
             .putInt("voice", s.voiceLevel.ordinal)
             .putInt("screen", s.screenLevel.ordinal)
+            .putBoolean("controlPlayer", s.controlPlayer)
             .apply()
     }
 

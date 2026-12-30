@@ -28,6 +28,7 @@ import com.parejaplay.domain.PlaybackSync
 import com.parejaplay.domain.Protocol
 import com.parejaplay.domain.ShareQuality
 import com.parejaplay.domain.UserSettings
+import com.parejaplay.media.MediaKeyPlayerControl
 import com.parejaplay.sync.ManualCountdownSync
 import com.parejaplay.ui.OverlayController
 
@@ -71,7 +72,7 @@ class CallService : Service() {
 
         val peer = (application as App).peer
         val ov = OverlayController(this, peer, sfx, settings, { hangup() }, { want -> if (want) requestShare() else stopSharing() })
-        val sy: PlaybackSync = ManualCountdownSync(peer, ov)
+        val sy: PlaybackSync = ManualCountdownSync(peer, ov, MediaKeyPlayerControl(this) { st.load().controlPlayer })
         ov.sync = sy
         overlay = ov
         sync = sy
@@ -87,7 +88,6 @@ class CallService : Service() {
                 Protocol.CAM -> ov.onRemoteCam(payload == "1")
                 Protocol.MIC -> ov.onRemoteMic(payload == "1")
                 Protocol.SHARE -> ov.onRemoteShare(payload == "1")
-                Protocol.SVOL -> peer.setScreenAudioGain((payload.toIntOrNull() ?: 60).coerceIn(0, 100) / 100f * 2f)
                 Protocol.HEART -> ov.onHeart()
                 Protocol.BYE -> leave("Tu pareja terminó la llamada")
                 else -> Unit
@@ -222,8 +222,8 @@ class CallService : Service() {
         }
         ov.setSharing(true)
         peer.send(Protocol.SHARE, "1")
-        if (settings.shareAudio && !peer.screenAudioSupported) {
-            Toast.makeText(this, "Se comparte la pantalla sin sonido: esta versión no permite mezclarlo", Toast.LENGTH_LONG).show()
+        if (settings.shareAudio && !peer.screenAudioActive) {
+            Toast.makeText(this, "Se comparte la pantalla sin sonido: el celular o la app que usas no permiten capturarlo", Toast.LENGTH_LONG).show()
         }
         watchRotation()
     }

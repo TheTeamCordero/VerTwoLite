@@ -45,3 +45,16 @@ Usen audífonos para evitar eco.
 - **Sonidos** (SoundPool, respetan el modo silencio): entrar, salir, cuenta regresiva, play/pausa y corazón. Al colgar se avisa a la pareja (suena en los dos).
 - **Ajustes** (antes y durante la llamada): tamaño de la burbuja (en vivo), calidad y sonido de la pantalla compartida, volumen de los sonidos y volúmenes iniciales.
 - El sonido de la pantalla se engancha por reflexión: si la versión de WebRTC no lo permite, se transmite sin sonido y la app avisa.
+
+## v5.1 — arreglos y revisión para producción
+- **Cámara en negro / pantalla que no llegaba**: la app confundía qué video era la cámara y cuál la pantalla. Ahora los distingue por nombre y, si no viene, por orden de llegada.
+- **Sonido de la pantalla**: ya no se mezcla con la voz. Viaja por su propio canal (AAC, 48 kbps) y se reproduce en el celular de quien recibe con su propio volumen. Excluye el sonido de la propia app para evitar ecos.
+- **Gatito** con ojos de corazón al mandar/recibir un corazón; círculo pequeño por defecto.
+- **Burbuja**: se pega al borde izquierdo o derecho (donde la sueltes), recuerda la altura y se adapta al girar el celular.
+- **Play/Pausa real**: al terminar la cuenta regresiva se manda la orden al reproductor (YouTube, galería…). Se puede apagar en Ajustes.
+- **Seguridad**: solo se aceptan las órdenes PAUSE/PLAY; los mensajes de la pareja se limpian y se limitan en tamaño y frecuencia; sin tráfico sin cifrar; sin pantallas de error con datos internos.
+- **Publicación**: el workflow puede firmar con tu llave (secretos KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) y genera el .aab para Play Store. Ver SEGURIDAD.md.
+
+## v5.1.1 — parche de rotación
+- Al girar el celular mientras se comparte pantalla, la captura ya no crea una segunda pantalla virtual (en Android 14 y 15 eso cerraba la app): se redimensiona la existente y, si algo falla, se detiene la transmisión limpiamente.
+- El parche sobre el mezclador de audio ya no aplica: desde la v5.1 el sonido de la pantalla va por un canal aparte y el botón de silenciar solo afecta a la voz.
